@@ -16,6 +16,7 @@ namespace TrafficSettings
     {
         public const string DisplayVersion = "2.0.0";
         public static ILog log = LogManager.GetLogger($"{nameof(TrafficSettings)}.{nameof(Mod)}").SetShowsErrorsInUI(false);
+        public static ILog diagLog = LogManager.GetLogger($"{nameof(TrafficSettings)}.Diag").SetShowsErrorsInUI(false);
         public static Setting Settings { get; private set; }
 
         private static UpdateSystem s_UpdateSystem;
@@ -158,6 +159,7 @@ namespace TrafficSettings
                         (Action<string>)LogInfo,
                         (Action<string>)LogWarning,
                         (Action<string>)LogError,
+                        (Action<string>)LogDiag,
                         (Action<string>)TrafficSettingsStatusState.ShowBusy,
                         (Action<int, string>)((kind, msg) =>
                         {
@@ -168,12 +170,12 @@ namespace TrafficSettings
                     };
 
                     bool success = (bool)initMethod.Invoke(null, parameters);
-                    if (success && parameters[8] != null)
+                    if (success && parameters[9] != null)
                     {
-                        var runner = (Delegate)parameters[8];
-                        TrafficBridge.SetActionRunner((bool isRestore, out string message) =>
+                        var runner = (Delegate)parameters[9];
+                        TrafficBridge.SetActionRunner((int actionMode, out string message) =>
                         {
-                            object[] runnerArgs = new object[] { isRestore, null };
+                            object[] runnerArgs = new object[] { actionMode, null };
                             bool res = (bool)runner.DynamicInvoke(runnerArgs);
                             message = (string)runnerArgs[1];
                             return res;
@@ -261,6 +263,7 @@ namespace TrafficSettings
         public static void LogInfo(string message) => log.Info(message);
         public static void LogWarning(string message) => log.Warn(message);
         public static void LogError(string message) => log.Error(message);
+        public static void LogDiag(string message) => diagLog.Info(message);
     }
 
     public partial class TrafficSettingsBootstrapSystem : GameSystemBase

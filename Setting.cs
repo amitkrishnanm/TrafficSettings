@@ -56,6 +56,20 @@ namespace TrafficSettings
             }
         }
 
+        [SettingsUIButton]
+        [SettingsUISection(kSection, kActionsGroup)]
+        [SettingsUIDisableByCondition(typeof(Setting), nameof(IsBulkActionRunning))]
+        public bool LogDiagnosticSnapshot
+        {
+            set
+            {
+                if (value)
+                {
+                    ExecuteDiagnosticSnapshot();
+                }
+            }
+        }
+
         [SettingsUISection(kSection, kActionsGroup)]
         [SettingsUIValueVersion(typeof(TrafficSettingsStatusState), nameof(TrafficSettingsStatusState.StateVersion))]
         public string Status => TrafficSettingsStatusState.Message;
@@ -114,6 +128,23 @@ namespace TrafficSettings
                 TrafficSettingsStatusState.ShowResult(TrafficSettingsStatusKind.Warning, message ?? "Could not restore road access.");
             }
         }
+
+        private static void ExecuteDiagnosticSnapshot()
+        {
+            if (!TrafficBridge.IsAvailable)
+            {
+                if (!Mod.TryLoadCore())
+                {
+                    TrafficSettingsStatusState.ShowResult(TrafficSettingsStatusKind.Warning, "Traffic mod is not ready yet. Please ensure Traffic mod is enabled.");
+                    return;
+                }
+            }
+
+            if (!TrafficBridge.DumpDiagnosticSnapshot(out string message))
+            {
+                TrafficSettingsStatusState.ShowResult(TrafficSettingsStatusKind.Warning, message ?? "Could not dump diagnostic snapshot.");
+            }
+        }
     }
 
     public class LocaleEN : IDictionarySource
@@ -144,6 +175,10 @@ namespace TrafficSettings
                 { m_Setting.GetOptionLabelLocaleID(nameof(Setting.RestoreRoadAccess)), "Restore Building & Parking Access" },
                 { m_Setting.GetOptionDescLocaleID(nameof(Setting.RestoreRoadAccess)), "Clears accidental lane restrictions on 2-edge road segments, driveways, and parking lot entrances so vehicles can access all buildings and parking garages." },
                 { m_Setting.GetOptionWarningLocaleID(nameof(Setting.RestoreRoadAccess)), "This restores driveway and straight-road segments to vanilla road flow, clearing the 'No road access' issue on buildings and parking lots." },
+
+                // Log Diagnostic Snapshot
+                { m_Setting.GetOptionLabelLocaleID(nameof(Setting.LogDiagnosticSnapshot)), "Dump Unsafe Connections to Diag Log" },
+                { m_Setting.GetOptionDescLocaleID(nameof(Setting.LogDiagnosticSnapshot)), "Scans the city for any intersection currently carrying live Unsafe or U-turn car lanes and writes full details to Logs/TrafficSettings.Diag.log." },
 
                 // Status
                 { m_Setting.GetOptionLabelLocaleID(nameof(Setting.Status)), "Status" },

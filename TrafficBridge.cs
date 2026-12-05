@@ -1,6 +1,6 @@
 namespace TrafficSettings
 {
-    public delegate bool ActionRunnerDelegate(bool isRestore, out string message);
+    public delegate bool ActionRunnerDelegate(int actionMode, out string message);
 
     public static class TrafficBridge
     {
@@ -20,7 +20,7 @@ namespace TrafficSettings
                 error = "Traffic mod is still initializing. Please wait a moment and try again.";
                 return false;
             }
-            return s_ActionRunner(false, out error);
+            return s_ActionRunner(0, out error);
         }
 
         public static bool RestoreBuildingAndParkingAccess(out string message)
@@ -30,7 +30,17 @@ namespace TrafficSettings
                 message = "Traffic mod is still initializing. Please wait a moment and try again.";
                 return false;
             }
-            return s_ActionRunner(true, out message);
+            return s_ActionRunner(1, out message);
+        }
+
+        public static bool DumpDiagnosticSnapshot(out string message)
+        {
+            if (s_ActionRunner == null)
+            {
+                message = "Traffic mod is still initializing. Please wait a moment and try again.";
+                return false;
+            }
+            return s_ActionRunner(2, out message);
         }
     }
 }
