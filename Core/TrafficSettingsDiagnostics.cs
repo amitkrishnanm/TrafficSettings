@@ -20,8 +20,10 @@ namespace TrafficSettings.Core
         public readonly int SideUnsafeCarSubLanes;
         public readonly int TrackSubLanes;
         public readonly int BikeSubLanes;
+        public readonly int UnsafeBikeSubLanes;
+        public readonly int UTurnBikeSubLanes;
 
-        public SubLaneStats(int totalCar, int unsafeCar, int uturnCar, int sideUnsafeCar, int track, int bike)
+        public SubLaneStats(int totalCar, int unsafeCar, int uturnCar, int sideUnsafeCar, int track, int bike, int unsafeBike = 0, int uturnBike = 0)
         {
             TotalCarSubLanes = totalCar;
             UnsafeCarSubLanes = unsafeCar;
@@ -29,6 +31,8 @@ namespace TrafficSettings.Core
             SideUnsafeCarSubLanes = sideUnsafeCar;
             TrackSubLanes = track;
             BikeSubLanes = bike;
+            UnsafeBikeSubLanes = unsafeBike;
+            UTurnBikeSubLanes = uturnBike;
         }
     }
 
@@ -47,6 +51,8 @@ namespace TrafficSettings.Core
             int sideUnsafeCar = 0;
             int track = 0;
             int bike = 0;
+            int unsafeBike = 0;
+            int uturnBike = 0;
 
             DynamicBuffer<Game.Net.SubLane> subLanes = entityManager.GetBuffer<Game.Net.SubLane>(node);
             for (int i = 0; i < subLanes.Length; i++)
@@ -65,6 +71,7 @@ namespace TrafficSettings.Core
                 {
                     Game.Net.CarLane carLane = entityManager.GetComponentData<Game.Net.CarLane>(sub.m_SubLane);
                     bool isRoad = (sub.m_PathMethods & PathMethod.Road) != 0;
+                    bool isBike = (sub.m_PathMethods & PathMethod.Bicycle) != 0;
                     bool isSideConnection = (carLane.m_Flags & CarLaneFlags.SideConnection) != 0;
                     bool isUnsafe = (carLane.m_Flags & CarLaneFlags.Unsafe) != 0;
                     bool isUTurn = (carLane.m_Flags & (CarLaneFlags.UTurnLeft | CarLaneFlags.UTurnRight)) != 0;
@@ -91,10 +98,21 @@ namespace TrafficSettings.Core
                             }
                         }
                     }
+                    else if (isBike && !isSideConnection)
+                    {
+                        if (isUnsafe)
+                        {
+                            unsafeBike++;
+                        }
+                        if (isUTurn)
+                        {
+                            uturnBike++;
+                        }
+                    }
                 }
             }
 
-            return new SubLaneStats(totalCar, unsafeCar, uturnCar, sideUnsafeCar, track, bike);
+            return new SubLaneStats(totalCar, unsafeCar, uturnCar, sideUnsafeCar, track, bike, unsafeBike, uturnBike);
         }
 
         public static string DescribeNodeFull(EntityManager entityManager, Entity node, Dictionary<Entity, int> sessionSigs = null)
@@ -142,7 +160,7 @@ namespace TrafficSettings.Core
             sb.Append($" flags=[realPublic={isRealPublic},rb={roundabout},owner={owner},tl={trafficLights},auto={autoManaged},modConns={hasModConns},modLanes={modLaneCount},pending={hasPending},refresh={hasRefresh},del={deleted},tmp={temp}]");
             sb.Append($" hash=[known={hasKnown},saved={savedHash},live={liveHash},match={hasKnown && savedHash == liveHash}]");
             sb.Append($" sess=[has={hasSession},saved={savedSession},live={liveSession},match={hasSession && savedSession == liveSession}]");
-            sb.Append($" subLanes=[car={lanes.TotalCarSubLanes},unsafe={lanes.UnsafeCarSubLanes},uturn={lanes.UTurnCarSubLanes},side={lanes.SideUnsafeCarSubLanes},track={lanes.TrackSubLanes},bike={lanes.BikeSubLanes}]");
+            sb.Append($" subLanes=[car={lanes.TotalCarSubLanes},unsafe={lanes.UnsafeCarSubLanes},uturn={lanes.UTurnCarSubLanes},side={lanes.SideUnsafeCarSubLanes},track={lanes.TrackSubLanes},bike={lanes.BikeSubLanes},unsafeBike={lanes.UnsafeBikeSubLanes},uturnBike={lanes.UTurnBikeSubLanes}]");
             sb.Append(" edges=[");
             AppendConnectedEdges(entityManager, node, sb);
             sb.Append(']');
@@ -173,7 +191,7 @@ namespace TrafficSettings.Core
                     }
 
                     Game.Net.CarLane car = entityManager.GetComponentData<Game.Net.CarLane>(subEntity);
-                    if ((subLanes[i].m_PathMethods & PathMethod.Road) == 0 ||
+                    if ((subLanes[i].m_PathMethods & (PathMethod.Road | PathMethod.Bicycle)) == 0 ||
                         (car.m_Flags & CarLaneFlags.SideConnection) != 0)
                     {
                         continue;
@@ -290,5 +308,212 @@ namespace TrafficSettings.Core
         }
 
         public static string FormatEntity(Entity e) => $"{e.Index}:{e.Version}";
+
+        public static int LogActiveDeadEndNotifications(EntityManager entityManager, Dictionary<Entity, int> sessionSigs = null, HashSet<Entity> deadEndNodes = null)
+        {
+            using EntityQuery configQuery = entityManager.CreateEntityQuery(ComponentType.ReadOnly<TrafficConfigurationData>());
+            if (configQuery.IsEmptyIgnoreFilter)
+            {
+                return 0;
+            }
+
+            TrafficConfigurationData config = configQuery.GetSingleton<TrafficConfigurationData>();
+            if (config.m_DeadEndNotification == Entity.Null)
+            {
+                return 0;
+            }
+
+            using EntityQuery laneQuery = entityManager.CreateEntityQuery(new EntityQueryDesc
+            {
+                All = new[]
+                {
+                    ComponentType.ReadOnly<Game.Net.CarLane>(),
+                    ComponentType.ReadOnly<Game.Notifications.IconElement>(),
+                },
+                None = new[]
+                {
+                    ComponentType.ReadOnly<Deleted>(),
+                    ComponentType.ReadOnly<Game.Tools.Temp>(),
+                },
+            });
+
+            using NativeArray<Entity> lanes = laneQuery.ToEntityArray(Allocator.Temp);
+            int totalDeadEnds = 0;
+            int logged = 0;
+
+            for (int i = 0; i < lanes.Length; i++)
+            {
+                Entity subLane = lanes[i];
+                DynamicBuffer<Game.Notifications.IconElement> icons = entityManager.GetBuffer<Game.Notifications.IconElement>(subLane);
+                for (int k = 0; k < icons.Length; k++)
+                {
+                    Entity iconEntity = icons[k].m_Icon;
+                    if (!entityManager.Exists(iconEntity) ||
+                        entityManager.HasComponent<Deleted>(iconEntity) ||
+                        !entityManager.HasComponent<PrefabRef>(iconEntity) ||
+                        entityManager.GetComponentData<PrefabRef>(iconEntity).m_Prefab != config.m_DeadEndNotification)
+                    {
+                        continue;
+                    }
+
+                    totalDeadEnds++;
+                    if (logged >= 40 && deadEndNodes == null)
+                    {
+                        continue;
+                    }
+
+                    Entity ownerEdge = entityManager.HasComponent<Owner>(subLane)
+                        ? entityManager.GetComponentData<Owner>(subLane).m_Owner
+                        : Entity.Null;
+
+                    RoadTypes roadTypes = RoadTypes.None;
+                    if (entityManager.HasComponent<PrefabRef>(subLane))
+                    {
+                        Entity lanePrefab = entityManager.GetComponentData<PrefabRef>(subLane).m_Prefab;
+                        if (entityManager.HasComponent<CarLaneData>(lanePrefab))
+                        {
+                            roadTypes = entityManager.GetComponentData<CarLaneData>(lanePrefab).m_RoadTypes;
+                        }
+                    }
+
+                    string iconFlags = entityManager.HasComponent<Game.Notifications.Icon>(iconEntity)
+                        ? entityManager.GetComponentData<Game.Notifications.Icon>(iconEntity).m_Flags.ToString()
+                        : "none";
+
+                    Entity targetNode = Entity.Null;
+                    string deltaStr = "";
+                    int subLaneIdx = -1;
+                    if (entityManager.HasComponent<EdgeLane>(subLane) && ownerEdge != Entity.Null && entityManager.HasComponent<Edge>(ownerEdge))
+                    {
+                        EdgeLane edgeLane = entityManager.GetComponentData<EdgeLane>(subLane);
+                        Edge edge = entityManager.GetComponentData<Edge>(ownerEdge);
+                        bool isSecondary = entityManager.HasComponent<Game.Notifications.Icon>(iconEntity) &&
+                                           (entityManager.GetComponentData<Game.Notifications.Icon>(iconEntity).m_Flags & Game.Notifications.IconFlags.SecondaryLocation) != 0;
+                        float delta = isSecondary ? edgeLane.m_EdgeDelta.y : edgeLane.m_EdgeDelta.x;
+                        deltaStr = $"delta={edgeLane.m_EdgeDelta.x:F2}->{edgeLane.m_EdgeDelta.y:F2}";
+                        if (math.abs(delta) < 0.01f) targetNode = edge.m_Start;
+                        else if (math.abs(delta - 1f) < 0.01f) targetNode = edge.m_End;
+
+                        if (entityManager.HasComponent<Game.Net.Lane>(subLane))
+                        {
+                            Game.Net.Lane laneComp = entityManager.GetComponentData<Game.Net.Lane>(subLane);
+                            subLaneIdx = (isSecondary ? laneComp.m_EndNode.GetLaneIndex() : laneComp.m_StartNode.GetLaneIndex()) & 0xFF;
+                        }
+                    }
+
+                    if (deadEndNodes != null && targetNode != Entity.Null)
+                    {
+                        deadEndNodes.Add(targetNode);
+                    }
+
+                    if (logged >= 40)
+                    {
+                        continue;
+                    }
+
+                    logged++;
+                    string nodeDesc = targetNode != Entity.Null
+                        ? $"{DescribeNodeFull(entityManager, targetNode, sessionSigs)} {DescribeUnsafeDetails(entityManager, targetNode)}"
+                        : "node=UNKNOWN";
+
+                    CoreInitializer.LogDiag($"[DEAD_END_ICON] subLane={FormatEntity(subLane)} subIdx={subLaneIdx} edge={FormatEntity(ownerEdge)} roadTypes={roadTypes} iconFlags={iconFlags} {deltaStr} {nodeDesc}");
+                    if (logged <= 10 && targetNode != Entity.Null)
+                    {
+                        LogDeadEndNodeBreakdown(entityManager, targetNode, ownerEdge, subLane);
+                    }
+                }
+            }
+
+            CoreInitializer.LogDiag($"[DEAD_END_SUMMARY] activeDeadEndIcons={totalDeadEnds}");
+            return totalDeadEnds;
+        }
+
+        private static void LogDeadEndNodeBreakdown(EntityManager entityManager, Entity node, Entity deadEndEdge, Entity deadEndSubLane)
+        {
+            var sb = new StringBuilder(1024);
+            sb.Append($"[DEAD_END_BREAKDOWN] node={FormatEntity(node)} deadEdge={FormatEntity(deadEndEdge)} deadSub={FormatEntity(deadEndSubLane)}");
+
+            if (entityManager.HasComponent<Game.Net.Lane>(deadEndSubLane))
+            {
+                Game.Net.Lane dl = entityManager.GetComponentData<Game.Net.Lane>(deadEndSubLane);
+                bool isMaster = entityManager.HasComponent<MasterLane>(deadEndSubLane);
+                bool isSlave = entityManager.HasComponent<SlaveLane>(deadEndSubLane);
+                CarLaneFlags cFlags = entityManager.HasComponent<Game.Net.CarLane>(deadEndSubLane)
+                    ? entityManager.GetComponentData<Game.Net.CarLane>(deadEndSubLane).m_Flags
+                    : 0;
+                sb.Append($" deadLane=[start=({dl.m_StartNode.GetLaneIndex()}),mid=({dl.m_MiddleNode.GetLaneIndex()}),end=({dl.m_EndNode.GetLaneIndex()}),master={isMaster},slave={isSlave},flags={cFlags}]");
+            }
+
+            if (entityManager.HasComponent<Composition>(deadEndEdge))
+            {
+                Composition comp = entityManager.GetComponentData<Composition>(deadEndEdge);
+                if (entityManager.HasBuffer<NetCompositionLane>(comp.m_Edge))
+                {
+                    DynamicBuffer<NetCompositionLane> compLanes = entityManager.GetBuffer<NetCompositionLane>(comp.m_Edge);
+                    sb.Append(" compLanes=[");
+                    for (int i = 0; i < compLanes.Length; i++)
+                    {
+                        NetCompositionLane cl = compLanes[i];
+                        if ((cl.m_Flags & (LaneFlags.Road | LaneFlags.BicyclesOnly)) == 0) continue;
+                        sb.Append($"i={cl.m_Index}(pos={i},cw={cl.m_Carriageway},grp={cl.m_Group},f={cl.m_Flags}); ");
+                    }
+                    sb.Append(']');
+                }
+            }
+
+            if (entityManager.HasBuffer<ModifiedLaneConnections>(node))
+            {
+                DynamicBuffer<ModifiedLaneConnections> modLanes = entityManager.GetBuffer<ModifiedLaneConnections>(node);
+                sb.Append(" genConns=[");
+                for (int i = 0; i < modLanes.Length; i++)
+                {
+                    ModifiedLaneConnections ml = modLanes[i];
+                    Entity ce = ml.modifiedConnections;
+                    if (ce == Entity.Null || !entityManager.Exists(ce) || !entityManager.HasBuffer<GeneratedConnection>(ce)) continue;
+                    DynamicBuffer<GeneratedConnection> conns = entityManager.GetBuffer<GeneratedConnection>(ce);
+                    sb.Append($"({FormatEntity(ml.edgeEntity)}:{ml.laneIndex} cw={ml.carriagewayAndGroup.x},{ml.carriagewayAndGroup.y}=>[");
+                    for (int c = 0; c < conns.Length; c++)
+                    {
+                        GeneratedConnection gc = conns[c];
+                        if (c > 0) sb.Append(',');
+                        sb.Append($"{FormatEntity(gc.targetEntity)}:{gc.laneIndexMap.y}(cw={gc.carriagewayAndGroupIndexMap.z},{gc.carriagewayAndGroupIndexMap.w},m={gc.method},u={gc.isUnsafe})");
+                    }
+                    sb.Append("]); ");
+                }
+                sb.Append(']');
+            }
+
+            if (entityManager.HasBuffer<Game.Net.SubLane>(node))
+            {
+                DynamicBuffer<Game.Net.SubLane> subLanes = entityManager.GetBuffer<Game.Net.SubLane>(node);
+                sb.Append(" nodeSubLanes=[");
+                for (int i = 0; i < subLanes.Length; i++)
+                {
+                    Entity se = subLanes[i].m_SubLane;
+                    if (!entityManager.Exists(se) || !entityManager.HasComponent<Game.Net.CarLane>(se) || !entityManager.HasComponent<Game.Net.Lane>(se)) continue;
+                    Game.Net.Lane nl = entityManager.GetComponentData<Game.Net.Lane>(se);
+                    Game.Net.CarLane nc = entityManager.GetComponentData<Game.Net.CarLane>(se);
+                    bool isMaster = entityManager.HasComponent<MasterLane>(se);
+                    bool isSlave = entityManager.HasComponent<SlaveLane>(se);
+                    if ((nc.m_Flags & CarLaneFlags.SideConnection) != 0) continue;
+                    string srcEdge = "?";
+                    string dstEdge = "?";
+                    if (entityManager.HasBuffer<ConnectedEdge>(node))
+                    {
+                        DynamicBuffer<ConnectedEdge> ce = entityManager.GetBuffer<ConnectedEdge>(node);
+                        for (int e = 0; e < ce.Length; e++)
+                        {
+                            var pn = new Game.Pathfind.PathNode(ce[e].m_Edge, 0);
+                            if (pn.OwnerEquals(nl.m_StartNode)) srcEdge = FormatEntity(ce[e].m_Edge);
+                            if (pn.OwnerEquals(nl.m_EndNode)) dstEdge = FormatEntity(ce[e].m_Edge);
+                        }
+                    }
+                    sb.Append($"{srcEdge}:{nl.m_StartNode.GetLaneIndex()}->{dstEdge}:{nl.m_EndNode.GetLaneIndex()}(m={subLanes[i].m_PathMethods},M={isMaster},S={isSlave}); ");
+                }
+                sb.Append(']');
+            }
+
+            CoreInitializer.LogDiag(sb.ToString());
+        }
     }
 }
