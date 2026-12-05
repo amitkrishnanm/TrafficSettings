@@ -812,7 +812,61 @@ namespace TrafficSettings.Core
                     int sawUnsafeConnCount = 0;
                     int sawUTurnConnCount = 0;
 
+                    var laneCapsByKey = new Dictionary<TrafficSettingsNodeSelection.TargetLaneKey, TrafficSettingsNodeSelection.LaneDirectionCaps>();
+                    TrafficSettingsNodeSelection.CollectNodeLaneCaps(EntityManager, node, laneCapsByKey);
+                    var bikeOnlySourcesWithBikeToBike = new HashSet<LaneKey>();
+                    var bikeOnlyTargetsWithBikeInput = new HashSet<TrafficSettingsNodeSelection.TargetLaneKey>();
+
                     DynamicBuffer<ConnectorElement> connectorElements = connectorElementBuffer[editEntity];
+                    for (int cIdx = 0; cIdx < connectorElements.Length; cIdx++)
+                    {
+                        Entity connectorEntity = connectorElements[cIdx].entity;
+                        if (!connectorData.HasComponent(connectorEntity))
+                        {
+                            continue;
+                        }
+
+                        Connector connector = connectorData[connectorEntity];
+                        if (connector.connectorType != ConnectorType.Source || !laneConnectionsBuffer.HasBuffer(connectorEntity))
+                        {
+                            continue;
+                        }
+
+                        var srcTargetKey = new TrafficSettingsNodeSelection.TargetLaneKey(connector.edge, connector.laneIndex);
+                        if (!laneCapsByKey.TryGetValue(srcTargetKey, out var srcCaps) || srcCaps.SupportsCar || !srcCaps.SupportsBike)
+                        {
+                            continue;
+                        }
+
+                        DynamicBuffer<TrafficLaneConnection> laneConns = laneConnectionsBuffer[connectorEntity];
+                        for (int lc = 0; lc < laneConns.Length; lc++)
+                        {
+                            Entity connEntity = laneConns[lc].connection;
+                            if (!connectionsBuffer.HasBuffer(connEntity))
+                            {
+                                continue;
+                            }
+
+                            DynamicBuffer<Connection> conns = connectionsBuffer[connEntity];
+                            for (int c = 0; c < conns.Length; c++)
+                            {
+                                Connection conn = conns[c];
+                                if ((conn.method & PathMethod.Bicycle) == 0 ||
+                                    TrafficSettingsNodeSelection.IsUTurn(conn.sourceEdge, conn.targetEdge, node, edgeData, curveData))
+                                {
+                                    continue;
+                                }
+
+                                var tgtKey = new TrafficSettingsNodeSelection.TargetLaneKey(conn.targetEdge, conn.targetNode.GetLaneIndex() & 0xFF);
+                                if (laneCapsByKey.TryGetValue(tgtKey, out var tgtCaps) && !tgtCaps.SupportsCar && tgtCaps.SupportsBike)
+                                {
+                                    bikeOnlySourcesWithBikeToBike.Add(new LaneKey(connector.edge, connector.laneIndex));
+                                    bikeOnlyTargetsWithBikeInput.Add(tgtKey);
+                                }
+                            }
+                        }
+                    }
+
                     for (int cIdx = 0; cIdx < connectorElements.Length; cIdx++)
                     {
                         Entity connectorEntity = connectorElements[cIdx].entity;
@@ -830,17 +884,22 @@ namespace TrafficSettings.Core
                         sourceLaneCount++;
                         LaneKey laneKey = new LaneKey(connector.edge, connector.laneIndex);
 
-                        // Leave Owner driveway edges (attached directly to a 3-way intersection)
-                        // and pure track lanes (tram/train/subway) unmanaged.
-                        // Pure bike lanes and SharedCarBike lanes are managed with Rule 1 & Rule 2 dead-end protection.
+                        // Leave Owner driveway edges, pure track lanes, and BicyclesOnly lanes with no bike-to-bike connections unmanaged.
                         bool isOwnerEdge = ownerData.HasComponent(connector.edge);
                         bool isPureTrackGroup = (connector.vehicleGroup & VehicleGroup.TrackGroup) != 0 &&
                                                 (connector.vehicleGroup & (VehicleGroup.Car | VehicleGroup.Bike | VehicleGroup.Highway)) == 0;
+                        bool isIsolatedBikeOnlySource = laneCapsByKey.TryGetValue(
+                                                            new TrafficSettingsNodeSelection.TargetLaneKey(connector.edge, connector.laneIndex),
+                                                            out var laneCaps) &&
+                                                        !laneCaps.SupportsCar &&
+                                                        laneCaps.SupportsBike &&
+                                                        !bikeOnlySourcesWithBikeToBike.Contains(laneKey);
 
-                        if ((isOwnerEdge || isPureTrackGroup) && !existingCustomLanes.Contains(laneKey))
+                        if ((isOwnerEdge || isPureTrackGroup || isIsolatedBikeOnlySource) && !existingCustomLanes.Contains(laneKey))
                         {
                             if (isOwnerEdge) unmanagedOwnerCount++;
                             if (isPureTrackGroup) unmanagedPureTrackCount++;
+                            if (isIsolatedBikeOnlySource) unmanagedPureBikeCount++;
                             unmanagedLanes.Add(laneKey);
                             continue;
                         }
@@ -892,7 +951,17 @@ namespace TrafficSettings.Core
                                         nonUTurnVehicleCount++;
                                         if (conn.isUnsafe)
                                         {
-                                            unsafeNonUTurnVehicleCount++;
+                                            var tgtKey = new TrafficSettingsNodeSelection.TargetLaneKey(conn.targetEdge, conn.targetNode.GetLaneIndex() & 0xFF);
+                                            bool isIsolatedCarToBikeOnly = !laneCaps.SupportsCar && laneCaps.SupportsBike
+                                                ? false
+                                                : laneCapsByKey.TryGetValue(tgtKey, out var tgtCaps) &&
+                                                  !tgtCaps.SupportsCar &&
+                                                  tgtCaps.SupportsBike &&
+                                                  !bikeOnlyTargetsWithBikeInput.Contains(tgtKey);
+                                            if (!isIsolatedCarToBikeOnly)
+                                            {
+                                                unsafeNonUTurnVehicleCount++;
+                                            }
                                         }
                                     }
                                 }
