@@ -180,7 +180,6 @@ namespace TrafficSettings.Core
                 entityManager.HasComponent<Deleted>(node) ||
                 entityManager.HasComponent<Game.Tools.Temp>(node) ||
                 entityManager.HasComponent<Roundabout>(node) ||
-                entityManager.HasComponent<Owner>(node) || // Internal building/lot node
                 IsMoveableBridgeNode(entityManager, node) ||
                 !entityManager.HasBuffer<ConnectedEdge>(node) ||
                 !entityManager.HasBuffer<Game.Net.SubLane>(node))
@@ -188,6 +187,7 @@ namespace TrafficSettings.Core
                 return false;
             }
 
+            bool hasOwnerNode = entityManager.HasComponent<Owner>(node);
             DynamicBuffer<ConnectedEdge> connectedEdges = entityManager.GetBuffer<ConnectedEdge>(node);
             if (connectedEdges.Length < 2)
             {
@@ -196,7 +196,9 @@ namespace TrafficSettings.Core
 
             int activeEdgeCount = 0;
             int publicRoadCount = 0;
-            bool hasOwnerEdge = false;
+            int publicTrackOnlyCount = 0;
+            bool hasOwnerRoadEdge = false;
+            bool hasOwnerTrackOnlyEdge = false;
             Entity firstPublicEdge = Entity.Null;
             Entity secondPublicEdge = Entity.Null;
 
@@ -211,13 +213,23 @@ namespace TrafficSettings.Core
                 }
 
                 activeEdgeCount++;
-                if (entityManager.HasComponent<Owner>(edgeEntity)) // Building driveway / parking lot road
+                bool isRoadEdge = IsPublicRoadEdge(entityManager, edgeEntity);
+                bool isTrackOnlyEdge = !isRoadEdge && IsTrackOnlyEdge(entityManager, edgeEntity);
+
+                if (entityManager.HasComponent<Owner>(edgeEntity)) // Building driveway / parking lot / station edge
                 {
-                    hasOwnerEdge = true;
+                    if (isRoadEdge)
+                    {
+                        hasOwnerRoadEdge = true;
+                    }
+                    else if (isTrackOnlyEdge)
+                    {
+                        hasOwnerTrackOnlyEdge = true;
+                    }
                     continue;
                 }
 
-                if (IsPublicRoadEdge(entityManager, edgeEntity))
+                if (isRoadEdge)
                 {
                     publicRoadCount++;
                     if (firstPublicEdge == Entity.Null)
@@ -229,6 +241,17 @@ namespace TrafficSettings.Core
                         secondPublicEdge = edgeEntity;
                     }
                 }
+                else if (isTrackOnlyEdge)
+                {
+                    publicTrackOnlyCount++;
+                }
+            }
+
+            // Internal building/parking nodes are excluded; only allow Owner boundary nodes where an in-between
+            // road tram station/track asset connects strictly via pure track edges to >= 2 non-Owner public roads.
+            if (hasOwnerNode)
+            {
+                return !hasOwnerRoadEdge && hasOwnerTrackOnlyEdge && publicRoadCount >= 2;
             }
 
             if (publicRoadCount >= 3)
@@ -236,9 +259,15 @@ namespace TrafficSettings.Core
                 return true;
             }
 
+            // Two public roads meeting an unowned pure track branch (e.g. tram/rail junction onto street).
+            if (publicRoadCount == 2 && !hasOwnerRoadEdge && (publicTrackOnlyCount > 0 || hasOwnerTrackOnlyEdge))
+            {
+                return true;
+            }
+
             return activeEdgeCount == 2 &&
                    publicRoadCount == 2 &&
-                   !hasOwnerEdge &&
+                   !hasOwnerRoadEdge &&
                    IsPublicTwoEdgeTransition(entityManager, node, firstPublicEdge, secondPublicEdge);
         }
 
@@ -267,12 +296,41 @@ namespace TrafficSettings.Core
 
                 // Preserve already-cleaned unequal-prefab highway transitions from being reverted to vanilla.
                 if (entityManager.HasComponent<TrafficSettingsAutoManaged>(node) &&
-                    entityManager.HasComponent<PrefabRef>(edgeA) &&
-                    entityManager.HasComponent<PrefabRef>(edgeB) &&
-                    entityManager.GetComponentData<PrefabRef>(edgeA).m_Prefab != entityManager.GetComponentData<PrefabRef>(edgeB).m_Prefab)
+                    HasDifferentPrefabOrComposition(entityManager, edgeA, edgeB, checkComposition: false))
                 {
                     return true;
                 }
+
+                return false;
+            }
+
+            // Non-highway 2-edge road transitions with differing compositions/prefabs (e.g. in-between road tram
+            // stations / median platform breaks) create real edge-to-edge Car U-turn/unsafe sublanes at the node.
+            if (HasDifferentPrefabOrComposition(entityManager, edgeA, edgeB, checkComposition: true) &&
+                (HasNonSideUnsafeOrUTurnNodeSubLane(entityManager, node, carOnly: true, excludeMiddleSegment: true) ||
+                 entityManager.HasComponent<TrafficSettingsAutoManaged>(node)))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool HasDifferentPrefabOrComposition(EntityManager entityManager, Entity edgeA, Entity edgeB, bool checkComposition)
+        {
+            if (entityManager.HasComponent<PrefabRef>(edgeA) &&
+                entityManager.HasComponent<PrefabRef>(edgeB) &&
+                entityManager.GetComponentData<PrefabRef>(edgeA).m_Prefab != entityManager.GetComponentData<PrefabRef>(edgeB).m_Prefab)
+            {
+                return true;
+            }
+
+            if (checkComposition &&
+                entityManager.HasComponent<Composition>(edgeA) &&
+                entityManager.HasComponent<Composition>(edgeB) &&
+                entityManager.GetComponentData<Composition>(edgeA).m_Edge != entityManager.GetComponentData<Composition>(edgeB).m_Edge)
+            {
+                return true;
             }
 
             return false;
@@ -345,22 +403,38 @@ namespace TrafficSettings.Core
             return true;
         }
 
-        private static bool HasNonSideUnsafeOrUTurnNodeSubLane(EntityManager entityManager, Entity node)
+        private static bool HasNonSideUnsafeOrUTurnNodeSubLane(
+            EntityManager entityManager,
+            Entity node,
+            bool carOnly = false,
+            bool excludeMiddleSegment = false)
         {
             if (!entityManager.HasBuffer<Game.Net.SubLane>(node))
             {
                 return false;
             }
 
+            PathMethod requiredMethod = carOnly ? PathMethod.Road : (PathMethod.Road | PathMethod.Bicycle);
             DynamicBuffer<Game.Net.SubLane> subLanes = entityManager.GetBuffer<Game.Net.SubLane>(node);
             for (int i = 0; i < subLanes.Length; i++)
             {
                 Game.Net.SubLane sub = subLanes[i];
-                if ((sub.m_PathMethods & (PathMethod.Road | PathMethod.Bicycle)) == 0 ||
+                if ((sub.m_PathMethods & requiredMethod) == 0 ||
                     !entityManager.Exists(sub.m_SubLane) ||
                     !entityManager.HasComponent<Game.Net.CarLane>(sub.m_SubLane))
                 {
                     continue;
+                }
+
+                if (excludeMiddleSegment && entityManager.HasComponent<Lane>(sub.m_SubLane))
+                {
+                    Lane lane = entityManager.GetComponentData<Lane>(sub.m_SubLane);
+                    int startSeg = (lane.m_StartNode.GetLaneIndex() >> 8) & 0xFF;
+                    int endSeg = (lane.m_EndNode.GetLaneIndex() >> 8) & 0xFF;
+                    if (startSeg == 1 || endSeg == 1)
+                    {
+                        continue;
+                    }
                 }
 
                 CarLaneFlags carFlags = entityManager.GetComponentData<Game.Net.CarLane>(sub.m_SubLane).m_Flags;
@@ -757,14 +831,18 @@ namespace TrafficSettings.Core
             CollectNodeLaneDirectionCaps(entityManager, node, Entity.Null, laneCapsByKey, null, null, null, out _, out _);
         }
 
-        private static bool HasOtherEdgeBikeOnlyTarget(Dictionary<TargetLaneKey, LaneDirectionCaps> laneCapsByKey, Entity excludedEdge)
+        private static bool HasOtherUnreachedBikeOnlyTarget(
+            Dictionary<TargetLaneKey, LaneDirectionCaps> laneCapsByKey,
+            Entity excludedEdge,
+            HashSet<TargetLaneKey> reachedBikeCrossEdgeTargets)
         {
             foreach (var kv in laneCapsByKey)
             {
                 if (!kv.Key.Edge.Equals(excludedEdge) &&
                     kv.Value.CanBeTarget &&
                     kv.Value.SupportsBike &&
-                    !kv.Value.SupportsCar)
+                    !kv.Value.SupportsCar &&
+                    !reachedBikeCrossEdgeTargets.Contains(kv.Key))
                 {
                     return true;
                 }
@@ -1000,6 +1078,7 @@ namespace TrafficSettings.Core
             var bikeCandidates = new List<FallbackRoadCandidate>();
             var laneKeepBikeIndices = new Dictionary<int, HashSet<int>>();
             var bikeOnlyTargetsWithBikeInput = new HashSet<TargetLaneKey>();
+            var bikeOnlyLaneHasBikeToBike = new HashSet<int>();
             var lanesToReleaseToVanilla = new HashSet<int>();
 
             // Pass 1: Analyze each lane and collect node-wide target-lane reachability + fallback candidates.
@@ -1046,8 +1125,26 @@ namespace TrafficSettings.Core
                 }
 
                 bool hasSrcCaps = laneCapsByKey.TryGetValue(new TargetLaneKey(modLane.edgeEntity, modLane.laneIndex), out var modSrcCaps);
-                bool modSrcIsCar = !hasSrcCaps || modSrcCaps.SupportsCar;
                 bool modSrcIsBikeOnly = hasSrcCaps && modSrcCaps.SupportsBike && !modSrcCaps.SupportsCar;
+
+                bool hasBikeToBikeExit = false;
+                if (modSrcIsBikeOnly)
+                {
+                    for (int j = 0; j < connections.Length; j++)
+                    {
+                        GeneratedConnection conn = connections[j];
+                        if ((conn.method & PathMethod.Bicycle) != 0 &&
+                            (!stripInvalidEdges || (EntityManagerIsValidEdge(entityManager, conn.sourceEntity) && EntityManagerIsValidEdge(entityManager, conn.targetEntity))) &&
+                            !IsUTurn(entityManager, conn.sourceEntity, conn.targetEntity, node) &&
+                            !IsCrossTypeBikeMerge(laneCapsByKey, in conn, out _, out _, out bool tgtCar, out bool tgtBike) &&
+                            !tgtCar && tgtBike)
+                        {
+                            hasBikeToBikeExit = true;
+                            bikeOnlyLaneHasBikeToBike.Add(i);
+                            break;
+                        }
+                    }
+                }
 
                 int safeRoad = 0, unsafeRoad = 0, uTurnRoad = 0, bestUTurnRoadIdx = -1;
                 float bestUTurnRoadScore = float.NegativeInfinity;
@@ -1111,8 +1208,11 @@ namespace TrafficSettings.Core
                             bikeOnlyTargetsWithBikeInput.Add(targetKey);
                         }
 
+                        // If a BicyclesOnly lane has bike-to-bike exits, forbid cross-type bike merges;
+                        // otherwise treat safe shared car+bike exits as valid so only unsafe/U-turn merges are stripped.
+                        bool crossMergeBlocked = isCrossTypeBikeMerge && (!modSrcIsBikeOnly || hasBikeToBikeExit);
                         bool trackBikeTarget = !tgtSupportsCar && !isCrossTypeBikeMerge;
-                        bool unsafeBikeForKeep = conn.isUnsafe || isCrossTypeBikeMerge;
+                        bool unsafeBikeForKeep = conn.isUnsafe || crossMergeBlocked;
                         bool addedBikeCand = false;
                         AnalyzeMethodTrack(
                             j,
@@ -1142,9 +1242,9 @@ namespace TrafficSettings.Core
                 BuildRule1KeepSet(node, in modLane, "Road", safeRoad, unsafeRoad, uTurnRoad, bestUTurnRoadIdx, bestUnsafeRoadByTarget, -1, laneKeepRoadIndices, i);
                 if (modSrcIsBikeOnly)
                 {
-                    if (safeBike == 0 && bestNonCrossUnsafeBikeByTarget.Count == 0)
+                    // Never force a BicyclesOnly lane with zero bike-to-bike exits and zero safe shared exits into car lanes.
+                    if (!hasBikeToBikeExit && safeBike == 0)
                     {
-                        // No bike-to-bike connections exist on this BicyclesOnly lane: leave it vanilla.
                         if (!hasAnyTrackOnLane)
                         {
                             lanesToReleaseToVanilla.Add(i);
@@ -1176,6 +1276,10 @@ namespace TrafficSettings.Core
                 {
                     continue;
                 }
+
+                bool hasSrcCaps = laneCapsByKey.TryGetValue(new TargetLaneKey(modLane.edgeEntity, modLane.laneIndex), out var modSrcCaps);
+                bool modSrcIsBikeOnly = hasSrcCaps && modSrcCaps.SupportsBike && !modSrcCaps.SupportsCar;
+                bool hasBikeToBikeExit = modSrcIsBikeOnly && bikeOnlyLaneHasBikeToBike.Contains(i);
 
                 laneKeepRoadIndices.TryGetValue(i, out HashSet<int> keepRoadSet);
                 laneKeepBikeIndices.TryGetValue(i, out HashSet<int> keepBikeSet);
@@ -1215,12 +1319,20 @@ namespace TrafficSettings.Core
                         out _,
                         out tgtSupportsCar,
                         out tgtSupportsBike);
-                    bool preserveIsolatedCarToBike = hasBike && isCrossTypeBikeMerge && !tgtSupportsCar && tgtSupportsBike &&
+                    // Preserve safe Car+Bike->BicyclesOnly feeds only when no bike-to-bike input reaches that target;
+                    // for isolated BicyclesOnly sources (no bike-to-bike exit), strip unsafe/U-turn but preserve safe exits.
+                    bool preserveIsolatedCarToBike = hasBike && !isUTurn && !conn.isUnsafe && isCrossTypeBikeMerge &&
+                                                     !tgtSupportsCar && tgtSupportsBike &&
                                                      !bikeOnlyTargetsWithBikeInput.Contains(targetKey);
+                    bool allowIsolatedBikeExit = modSrcIsBikeOnly && !hasBikeToBikeExit && !isUTurn && !conn.isUnsafe;
+                    bool keepRule1BikeWithRoadFallback = hasBike && keepRoadSet != null && keepRoadSet.Contains(j) &&
+                                                         !isCrossTypeBikeMerge && tgtSupportsBike;
 
                     bool keepRoad = hasRoad && ((!isUTurn && !conn.isUnsafe) || (keepRoadSet != null && keepRoadSet.Contains(j)));
                     bool keepBike = hasBike && ((!isUTurn && !conn.isUnsafe && !isCrossTypeBikeMerge) ||
                                                 preserveIsolatedCarToBike ||
+                                                allowIsolatedBikeExit ||
+                                                keepRule1BikeWithRoadFallback ||
                                                 (keepBikeSet != null && keepBikeSet.Contains(j)));
                     bool keepTrack = hasTrack;
 
@@ -1245,7 +1357,7 @@ namespace TrafficSettings.Core
                         reachableBikeAfter.Add(targetKey);
                     }
 
-                    bool newUnsafe = preserveIsolatedCarToBike ? conn.isUnsafe : false;
+                    const bool newUnsafe = false;
                     if (newMethod != conn.method || conn.isUnsafe != newUnsafe)
                     {
                         conn.method = newMethod;
@@ -1266,7 +1378,8 @@ namespace TrafficSettings.Core
                 anyChanged = true;
             }
 
-            // Release any BicyclesOnly source lanes that had zero bike-to-bike connections back to vanilla.
+            // Release BicyclesOnly source lanes that have no bike-to-bike exits and no safe shared exits back to vanilla
+            // rather than forcing a bike lane to merge into car lanes.
             if (lanesToReleaseToVanilla.Count > 0)
             {
                 for (int i = modifiedLanes.Length - 1; i >= 0; i--)
@@ -1284,19 +1397,20 @@ namespace TrafficSettings.Core
                     modifiedLanes.RemoveAt(i);
                     anyChanged = true;
                 }
+            }
 
-                if (modifiedLanes.Length == 0)
+            if (modifiedLanes.Length == 0)
+            {
+                entityManager.RemoveComponent<ModifiedLaneConnections>(node);
+                if (entityManager.HasComponent<ModifiedConnections>(node))
                 {
-                    entityManager.RemoveComponent<ModifiedLaneConnections>(node);
-                    if (entityManager.HasComponent<ModifiedConnections>(node))
-                    {
-                        entityManager.RemoveComponent<ModifiedConnections>(node);
-                    }
-                    if (entityManager.HasComponent<TrafficSettingsAutoManaged>(node))
-                    {
-                        entityManager.RemoveComponent<TrafficSettingsAutoManaged>(node);
-                    }
+                    entityManager.RemoveComponent<ModifiedConnections>(node);
                 }
+                if (entityManager.HasComponent<TrafficSettingsAutoManaged>(node))
+                {
+                    entityManager.RemoveComponent<TrafficSettingsAutoManaged>(node);
+                }
+                anyChanged = true;
             }
 
             if (isLaneEditable == null && anyChanged && !entityManager.HasComponent<Updated>(node))
@@ -1454,7 +1568,7 @@ namespace TrafficSettings.Core
                     {
                         hasIncomingLane = true;
                         if (supportsCar) incomingCarSources?.Add(laneKey);
-                        if (supportsBike) incomingBikeSources?.Add(laneKey);
+                        if (supportsBike && !supportsCar) incomingBikeSources?.Add(laneKey);
                     }
 
                     if (canBeTarget && !isTwoway && (supportsCar || supportsBike))
@@ -1476,7 +1590,8 @@ namespace TrafficSettings.Core
             EntityManager entityManager,
             Entity node,
             Entity deadEndIconPrefab,
-            bool cleanCustom)
+            bool cleanCustom,
+            bool allowCustomDeadEndRepair = false)
         {
             if (!entityManager.Exists(node) ||
                 entityManager.HasComponent<Deleted>(node) ||
@@ -1487,7 +1602,7 @@ namespace TrafficSettings.Core
             }
 
             bool isAuto = entityManager.HasComponent<TrafficSettingsAutoManaged>(node);
-            if (!isAuto && !cleanCustom)
+            if (!isAuto && !cleanCustom && !allowCustomDeadEndRepair)
             {
                 return false;
             }
@@ -1522,14 +1637,29 @@ namespace TrafficSettings.Core
                 Entity connEntity = modLane.modifiedConnections;
                 bool isStaleLane = false;
 
-                if (connEntity != Entity.Null && entityManager.Exists(connEntity) && entityManager.HasBuffer<GeneratedConnection>(connEntity))
+                if (!EntityManagerIsValidEdge(entityManager, modLane.edgeEntity) ||
+                    connEntity == Entity.Null ||
+                    !entityManager.Exists(connEntity) ||
+                    entityManager.HasComponent<Deleted>(connEntity) ||
+                    !entityManager.HasBuffer<GeneratedConnection>(connEntity))
+                {
+                    isStaleLane = true;
+                }
+                else
                 {
                     DynamicBuffer<GeneratedConnection> conns = entityManager.GetBuffer<GeneratedConnection>(connEntity);
-                    bool hasAnyVehicle = false;
                     bool hasAnyTrack = false;
                     for (int c = 0; c < conns.Length; c++)
                     {
                         GeneratedConnection gc = conns[c];
+                        if (!EntityManagerIsValidEdge(entityManager, gc.sourceEntity) ||
+                            !EntityManagerIsValidEdge(entityManager, gc.targetEntity) ||
+                            !gc.sourceEntity.Equals(modLane.edgeEntity))
+                        {
+                            isStaleLane = true;
+                            break;
+                        }
+
                         if ((gc.method & PathMethod.Track) != 0)
                         {
                             hasAnyTrack = true;
@@ -1539,7 +1669,6 @@ namespace TrafficSettings.Core
                             continue;
                         }
 
-                        hasAnyVehicle = true;
                         if (!laneCapsByKey.TryGetValue(new TargetLaneKey(gc.targetEntity, gc.laneIndexMap.y), out var tgtCaps) ||
                             !tgtCaps.CanBeTarget)
                         {
@@ -1560,7 +1689,7 @@ namespace TrafficSettings.Core
                         }
                     }
 
-                    if (!isStaleLane && hasAnyVehicle && !hasAnyTrack)
+                    if (!isStaleLane && !hasAnyTrack)
                     {
                         if (!laneCapsByKey.TryGetValue(new TargetLaneKey(modLane.edgeEntity, modLane.laneIndex), out var srcCaps) ||
                             !srcCaps.CanBeSource)
@@ -1672,7 +1801,7 @@ namespace TrafficSettings.Core
                 foreach (TargetLaneKey bikeSrcKey in bikeOnlyCrossCarSources)
                 {
                     if (!bikeOnlyCrossBikeOnlySources.Contains(bikeSrcKey) &&
-                        HasOtherEdgeBikeOnlyTarget(laneCapsByKey, bikeSrcKey.Edge))
+                        HasOtherUnreachedBikeOnlyTarget(laneCapsByKey, bikeSrcKey.Edge, reachedBikeCrossEdgeTargets))
                     {
                         hasSeveredOutgoingLane = true;
                         break;
@@ -1741,7 +1870,7 @@ namespace TrafficSettings.Core
             }
 
             DynamicBuffer<ConnectedEdge> connectedEdges = entityManager.GetBuffer<ConnectedEdge>(node);
-            var edgesWithIncomingLane = new HashSet<Entity>();
+            var incomingCarLanes = new List<TargetLaneKey>();
             var outgoingGroups = new HashSet<TargetGroupKey>();
 
             for (int i = 0; i < connectedEdges.Length; i++)
@@ -1756,7 +1885,9 @@ namespace TrafficSettings.Core
                     continue;
                 }
 
-                bool isStart = entityManager.GetComponentData<Edge>(edgeEntity).m_Start == node;
+                Edge edge = entityManager.GetComponentData<Edge>(edgeEntity);
+                bool isStart = edge.m_Start == node;
+                bool isEnd = edge.m_End == node;
 
                 if (EdgeHasDeadEndIconAtNode(entityManager, edgeEntity, isStart, deadEndIconPrefab))
                 {
@@ -1772,33 +1903,53 @@ namespace TrafficSettings.Core
                 DynamicBuffer<NetCompositionLane> lanes = entityManager.GetBuffer<NetCompositionLane>(comp.m_Edge);
                 for (int l = 0; l < lanes.Length; l++)
                 {
-                    LaneFlags flags = lanes[l].m_Flags;
-                    if ((flags & (LaneFlags.Slave | LaneFlags.Master)) == LaneFlags.Slave)
-                    {
-                        continue;
-                    }
-
-                    if ((flags & LaneFlags.Road) == 0)
+                    NetCompositionLane cl = lanes[l];
+                    LaneFlags flags = cl.m_Flags;
+                    if ((flags & (LaneFlags.Road | LaneFlags.BicyclesOnly)) != LaneFlags.Road)
                     {
                         continue;
                     }
 
                     bool isTwoway = (flags & LaneFlags.Twoway) != 0;
-                    bool isInvert = (flags & LaneFlags.Invert) != 0;
-                    bool leavesNode = isTwoway || (isInvert ? !isStart : isStart);
-                    bool entersNode = isTwoway || (isInvert ? isStart : !isStart);
+                    bool isSourceDir = isEnd == ((flags & LaneFlags.Invert) == 0);
+                    bool disconnected = isSourceDir
+                        ? (flags & LaneFlags.DisconnectedEnd) != 0
+                        : (flags & LaneFlags.DisconnectedStart) != 0;
+                    if (disconnected)
+                    {
+                        continue;
+                    }
 
-                    if (leavesNode) outgoingGroups.Add(new TargetGroupKey(edgeEntity, lanes[l].m_Carriageway, lanes[l].m_Group));
-                    if (entersNode) edgesWithIncomingLane.Add(edgeEntity);
+                    bool entersNode = isTwoway || isSourceDir;
+                    bool leavesNode = isTwoway || !isSourceDir;
+                    bool isSlave = (flags & (LaneFlags.Slave | LaneFlags.Master)) == LaneFlags.Slave;
+
+                    if (!isSlave && leavesNode)
+                    {
+                        outgoingGroups.Add(new TargetGroupKey(edgeEntity, cl.m_Carriageway, cl.m_Group));
+                    }
+
+                    if ((flags & LaneFlags.Master) == 0 && entersNode)
+                    {
+                        RoadTypes roadTypes = entityManager.HasComponent<CarLaneData>(cl.m_Lane)
+                            ? entityManager.GetComponentData<CarLaneData>(cl.m_Lane).m_RoadTypes
+                            : RoadTypes.Car;
+                        if ((roadTypes & RoadTypes.Car) != 0)
+                        {
+                            incomingCarLanes.Add(new TargetLaneKey(edgeEntity, cl.m_Index));
+                        }
+                    }
                 }
             }
 
             DynamicBuffer<ModifiedLaneConnections> modLanes = entityManager.GetBuffer<ModifiedLaneConnections>(node);
+            var modLaneKeys = new HashSet<TargetLaneKey>();
             var reachedTargetGroups = new HashSet<TargetGroupKey>();
 
             for (int i = 0; i < modLanes.Length; i++)
             {
                 ModifiedLaneConnections modLane = modLanes[i];
+                modLaneKeys.Add(new TargetLaneKey(modLane.edgeEntity, modLane.laneIndex));
                 Entity connEntity = modLane.modifiedConnections;
                 if (connEntity == Entity.Null || !entityManager.Exists(connEntity) || !entityManager.HasBuffer<GeneratedConnection>(connEntity))
                 {
@@ -1807,8 +1958,13 @@ namespace TrafficSettings.Core
 
                 DynamicBuffer<GeneratedConnection> conns = entityManager.GetBuffer<GeneratedConnection>(connEntity);
                 int vehicleCount = 0;
+                bool hasTrackConn = false;
                 for (int j = 0; j < conns.Length; j++)
                 {
+                    if ((conns[j].method & PathMethod.Track) != 0)
+                    {
+                        hasTrackConn = true;
+                    }
                     if ((conns[j].method & (PathMethod.Road | PathMethod.Bicycle)) != 0 && EntityManagerIsValidEdge(entityManager, conns[j].targetEntity))
                     {
                         vehicleCount++;
@@ -1816,8 +1972,8 @@ namespace TrafficSettings.Core
                     }
                 }
 
-                // A managed lane with zero vehicle connections is a dead end if another outgoing edge exists
-                if (vehicleCount == 0 && outgoingGroups.Count > 0)
+                // A managed non-track lane with zero vehicle connections is a dead end if another outgoing edge exists
+                if (!hasTrackConn && vehicleCount == 0 && outgoingGroups.Count > 0)
                 {
                     foreach (TargetGroupKey outGroup in outgoingGroups)
                     {
@@ -1829,7 +1985,7 @@ namespace TrafficSettings.Core
                 }
             }
 
-            if (edgesWithIncomingLane.Count > 0)
+            if (incomingCarLanes.Count > 0)
             {
                 foreach (TargetGroupKey outGroup in outgoingGroups)
                 {
@@ -1838,12 +1994,9 @@ namespace TrafficSettings.Core
                         continue;
                     }
 
-                    foreach (Entity inEdge in edgesWithIncomingLane)
+                    if (AreAllOtherSourcesCustomized(outGroup.Edge, incomingCarLanes, modLaneKeys))
                     {
-                        if (inEdge != outGroup.Edge)
-                        {
-                            return true;
-                        }
+                        return true;
                     }
                 }
             }
@@ -1947,6 +2100,31 @@ namespace TrafficSettings.Core
 
             TrafficLights trafficLights = entityManager.GetComponentData<TrafficLights>(node);
             return (trafficLights.m_Flags & TrafficLightFlags.MoveableBridge) != 0;
+        }
+
+        private static bool IsTrackOnlyEdge(EntityManager entityManager, Entity edgeEntity)
+        {
+            if (!entityManager.Exists(edgeEntity) || !entityManager.HasComponent<Composition>(edgeEntity))
+            {
+                return false;
+            }
+
+            Composition composition = entityManager.GetComponentData<Composition>(edgeEntity);
+            if (!entityManager.HasBuffer<NetCompositionLane>(composition.m_Edge))
+            {
+                return false;
+            }
+
+            DynamicBuffer<NetCompositionLane> lanes = entityManager.GetBuffer<NetCompositionLane>(composition.m_Edge);
+            for (int laneIndex = 0; laneIndex < lanes.Length; laneIndex++)
+            {
+                if ((lanes[laneIndex].m_Flags & LaneFlags.Track) != 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static bool IsPublicRoadEdge(EntityManager entityManager, Entity edgeEntity)

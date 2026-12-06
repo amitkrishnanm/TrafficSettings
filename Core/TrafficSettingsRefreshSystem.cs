@@ -1,6 +1,7 @@
 using Game;
 using Game.Common;
 using Game.Net;
+using Game.SceneFlow;
 using Game.Tools;
 using Unity.Collections;
 using Unity.Entities;
@@ -38,6 +39,11 @@ namespace TrafficSettings.Core
 
         protected override void OnUpdate()
         {
+            if (GameManager.instance == null || GameManager.instance.isGameLoading || !GameManager.instance.gameMode.IsGame())
+            {
+                return;
+            }
+
             using NativeArray<Entity> nodes = m_RefreshQuery.ToEntityArray(Allocator.Temp);
             using NativeList<Entity> edgesToDirty = new NativeList<Entity>(Allocator.Temp);
             using NativeList<Entity> nodesToDirty = new NativeList<Entity>(Allocator.Temp);
