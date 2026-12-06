@@ -15,3 +15,6 @@ A *Cities: Skylines II* mod (built on top of the **Traffic** mod by krzychu124) 
    dotnet build TrafficSettings.csproj -c Release
    ```
    `TrafficSettings.Core` builds into `bin/Core/<Configuration>/TrafficSettings.Core.dll` and is embedded as a resource inside `TrafficSettings.dll`.
+
+## License
+This project is **All Rights Reserved** (source-available for personal local builds and GitHub contributions only; no commercial use, redistribution, or patent grant). See [LICENSE.md](LICENSE.md) for details.
