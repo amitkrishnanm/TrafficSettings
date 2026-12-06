@@ -531,7 +531,7 @@ namespace TrafficSettings.Core
         /// while changing when branches are added/removed, roads are upgraded/replaced, medians/lanes/directions change,
         /// or one-way directions flip.
         /// </summary>
-        public static int ComputeTopologyHash(EntityManager entityManager, Entity node)
+        public static int ComputeTopologyHash(EntityManager entityManager, Entity node, bool includeNodeSignals = true)
         {
             if (!entityManager.Exists(node) || !entityManager.HasBuffer<ConnectedEdge>(node))
             {
@@ -539,16 +539,19 @@ namespace TrafficSettings.Core
             }
 
             int nodeSig = 0;
-            if (entityManager.HasComponent<Upgraded>(node))
+            if (includeNodeSignals)
             {
-                Upgraded nodeUpgraded = entityManager.GetComponentData<Upgraded>(node);
-                nodeSig = unchecked((nodeSig * 397) ^ (int)nodeUpgraded.m_Flags.m_General);
-                nodeSig = unchecked((nodeSig * 397) ^ (int)nodeUpgraded.m_Flags.m_Left);
-                nodeSig = unchecked((nodeSig * 397) ^ (int)nodeUpgraded.m_Flags.m_Right);
-            }
-            if (entityManager.HasComponent<TrafficLights>(node))
-            {
-                nodeSig = unchecked((nodeSig * 397) ^ (int)entityManager.GetComponentData<TrafficLights>(node).m_Flags);
+                if (entityManager.HasComponent<Upgraded>(node))
+                {
+                    Upgraded nodeUpgraded = entityManager.GetComponentData<Upgraded>(node);
+                    nodeSig = unchecked((nodeSig * 397) ^ (int)nodeUpgraded.m_Flags.m_General);
+                    nodeSig = unchecked((nodeSig * 397) ^ (int)nodeUpgraded.m_Flags.m_Left);
+                    nodeSig = unchecked((nodeSig * 397) ^ (int)nodeUpgraded.m_Flags.m_Right);
+                }
+                if (entityManager.HasComponent<TrafficLights>(node))
+                {
+                    nodeSig = unchecked((nodeSig * 397) ^ (int)entityManager.GetComponentData<TrafficLights>(node).m_Flags);
+                }
             }
 
             DynamicBuffer<ConnectedEdge> connectedEdges = entityManager.GetBuffer<ConnectedEdge>(node);

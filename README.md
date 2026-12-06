@@ -25,6 +25,7 @@ A *Cities: Skylines II* mod (built on top of the **Traffic** mod by krzychu124) 
 - **Remove All Unsafe Connections**: Scans city intersections in small frame-paced batches, removing unsafe turns and geometric U-turns while keeping customized safe lane connections intact and showing live scan progress.
 - **Automatic Intersection Monitoring (`RemoveUnsafeOnNewIntersections`)**: Detects newly created junctions, upgraded/replaced roads (even with identical lane counts), and edge topology changes, automatically settling and cleaning unsafe turns.
 - **Clean Customized Intersections (`CleanCustomIntersections`)**: Optionally strips unsafe connections from player-customized intersections without wiping valid custom lane setups.
+- **Keep Disabled Traffic Lights Off (`PreserveDisabledTrafficLights`)**: Prevents Cities: Skylines II from automatically re-enabling traffic lights you manually removed when adjacent roads are upgraded, split, or reconnected (while still respecting explicit manual re-enables).
 - **Restore Building & Parking Access (`RestoreRoadAccess`)**: Clears accidental lane overrides on 2-edge segments and driveways that block vehicles from reaching buildings or parking structures.
 - **Diagnostic Snapshot (`LogDiagnosticSnapshot`)**: Writes detailed intersection/lane diagnostic telemetry to the Cities: Skylines II logs for troubleshooting.
 

@@ -26,6 +26,8 @@ namespace TrafficSettings.Core
 
     public struct TrafficSettingsAutoManaged : IComponentData, IEmptySerializable { }
 
+    public struct TrafficSettingsKeepLightsRemoved : IComponentData, IEmptySerializable { }
+
     public struct TrafficSettingsKnownNode : IComponentData, ISerializable
     {
         public int TopologyHash;
@@ -63,13 +65,17 @@ namespace TrafficSettings.Core
         private EntityQuery m_PendingQuery;
         private EntityQuery m_RefreshQuery;
         private EntityQuery m_ExternalEditQuery;
+        private EntityQuery m_KeepLightsCheckQuery;
 
         private readonly List<Entity> m_PendingNodes = new List<Entity>();
         private readonly List<Entity> m_BatchNodes = new List<Entity>();
         private readonly List<Entity> m_BatchEditEntities = new List<Entity>();
         private readonly Dictionary<Entity, (int TopoHash, int SessionSig)> m_BatchStartSignatures = new Dictionary<Entity, (int, int)>();
         private readonly HashSet<Entity> m_ActiveExternalEditNodes = new HashSet<Entity>();
+        private readonly HashSet<Entity> m_ManualClearedVanillaNodes = new HashSet<Entity>();
         private readonly Dictionary<Entity, int> m_SessionEdgeSignatures = new Dictionary<Entity, int>();
+        private readonly Dictionary<Entity, int> m_EdgeBranchHashes = new Dictionary<Entity, int>();
+        private readonly Dictionary<Entity, int> m_DeadEndRetryCounts = new Dictionary<Entity, int>();
         private readonly HashSet<Entity> m_UpdatedCandidateSet = new HashSet<Entity>();
         private readonly List<Entity> m_UpdatedCandidateList = new List<Entity>();
         private readonly Dictionary<Entity, string> m_UpdatedTriggerSource = new Dictionary<Entity, string>();
@@ -205,6 +211,21 @@ namespace TrafficSettings.Core
                 },
             });
 
+            m_KeepLightsCheckQuery = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[]
+                {
+                    ComponentType.ReadOnly<Node>(),
+                    ComponentType.ReadOnly<TrafficSettingsKeepLightsRemoved>(),
+                    ComponentType.ReadOnly<TrafficLights>(),
+                },
+                None = new[]
+                {
+                    ComponentType.ReadOnly<Deleted>(),
+                    ComponentType.ReadOnly<Game.Tools.Temp>(),
+                },
+            });
+
             m_IsLoading = GameManager.instance != null && GameManager.instance.isGameLoading;
             m_IsGameModeActive = GameManager.instance != null && !m_IsLoading && GameManager.instance.gameMode.IsGame();
         }
@@ -237,6 +258,8 @@ namespace TrafficSettings.Core
             }
 
             m_PendingNodes.Clear();
+            m_ManualClearedVanillaNodes.Clear();
+            m_DeadEndRetryCounts.Clear();
             m_RestoredAccessCount = 0;
             m_CleanedCustomCount = 0;
             m_BulkInitialWaitFrames = 0;
@@ -501,21 +524,29 @@ namespace TrafficSettings.Core
                 return;
             }
 
-            // Track intersections opened in Traffic's Lane Connector tool so we don't overwrite them
+            // Track intersections opened in Traffic's Lane Connector tool so we don't overwrite them,
+            // and cancel any in-flight batch EditIntersection entities immediately so GenerateConnectorsSystem
+            // never collides with duplicate (node, edge, laneIndex) connectors.
             if (!m_ExternalEditQuery.IsEmptyIgnoreFilter)
             {
+                var editedSet = new HashSet<Entity>();
                 using NativeArray<EditIntersection> edits = m_ExternalEditQuery.ToComponentDataArray<EditIntersection>(Allocator.Temp);
                 for (int i = 0; i < edits.Length; i++)
                 {
                     Entity editedNode = edits[i].node;
                     if (editedNode != Entity.Null && EntityManager.Exists(editedNode))
                     {
+                        editedSet.Add(editedNode);
                         if (m_ActiveExternalEditNodes.Add(editedNode))
                         {
                             CoreInitializer.LogDiag($"[EXTERNAL_TOOL_OPEN] {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, editedNode, m_SessionEdgeSignatures)}");
                         }
-                        RemoveNodeFromPendingAndBatch(editedNode);
                     }
+                }
+
+                if (m_BatchEditEntities.Count > 0 || m_BatchNodes.Count > 0 || editedSet.Count > 0)
+                {
+                    CancelInFlightBatch(editedSet, requeueRemaining: true);
                 }
                 return;
             }
@@ -530,12 +561,20 @@ namespace TrafficSettings.Core
                         continue;
                     }
 
+                    bool hasCustom = TrafficSettingsNodeSelection.HasCustomLaneOverrides(EntityManager, editedNode);
                     bool removedAuto = false;
-                    if (TrafficSettingsNodeSelection.HasCustomLaneOverrides(EntityManager, editedNode) &&
-                        EntityManager.HasComponent<TrafficSettingsAutoManaged>(editedNode))
+                    if (hasCustom)
                     {
-                        EntityManager.RemoveComponent<TrafficSettingsAutoManaged>(editedNode);
-                        removedAuto = true;
+                        m_ManualClearedVanillaNodes.Remove(editedNode);
+                        if (EntityManager.HasComponent<TrafficSettingsAutoManaged>(editedNode))
+                        {
+                            EntityManager.RemoveComponent<TrafficSettingsAutoManaged>(editedNode);
+                            removedAuto = true;
+                        }
+                    }
+                    else
+                    {
+                        m_ManualClearedVanillaNodes.Add(editedNode);
                     }
 
                     SetKnownNode(editedNode, TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, editedNode));
@@ -566,7 +605,11 @@ namespace TrafficSettings.Core
                 return;
             }
 
-            // Tick delayed post-apply verification checks
+            // 1. Collect Updated node candidates once and preserve disabled traffic lights across road edits
+            CollectUpdatedCandidateNodes();
+            CheckTrafficLightPreservation();
+
+            // 2. Tick delayed post-apply verification checks
             TickPostApplyVerifications();
 
             if (m_PostBulkDeadEndCheckFrames > 0)
@@ -584,7 +627,7 @@ namespace TrafficSettings.Core
                 }
             }
 
-            // 1. Automated monitoring for new or structurally changed intersections
+            // 3. Automated monitoring for new or structurally changed intersections
             UpdateNewIntersectionsMonitoring();
 
             // 2. Process active bulk / queued actions
@@ -606,7 +649,10 @@ namespace TrafficSettings.Core
             m_BatchEditEntities.Clear();
             m_BatchStartSignatures.Clear();
             m_ActiveExternalEditNodes.Clear();
+            m_ManualClearedVanillaNodes.Clear();
             m_SessionEdgeSignatures.Clear();
+            m_EdgeBranchHashes.Clear();
+            m_DeadEndRetryCounts.Clear();
             m_UpdatedCandidateSet.Clear();
             m_UpdatedCandidateList.Clear();
             m_UpdatedTriggerSource.Clear();
@@ -640,38 +686,50 @@ namespace TrafficSettings.Core
             }
         }
 
-        private void RemoveNodeFromPendingAndBatch(Entity node)
+        private void CancelInFlightBatch(HashSet<Entity> excludeNodes, bool requeueRemaining)
         {
-            m_PendingNodes.RemoveAll(n => n == node);
-            m_BatchStartSignatures.Remove(node);
-
-            for (int i = m_BatchNodes.Count - 1; i >= 0; i--)
+            for (int i = 0; i < m_BatchEditEntities.Count; i++)
             {
-                if (m_BatchNodes[i] == node)
+                CleanupEditEntity(m_BatchEditEntities[i]);
+            }
+
+            if (requeueRemaining)
+            {
+                for (int i = m_BatchNodes.Count - 1; i >= 0; i--)
                 {
-                    if (i < m_BatchEditEntities.Count)
+                    Entity batchNode = m_BatchNodes[i];
+                    if (excludeNodes != null && excludeNodes.Contains(batchNode))
                     {
-                        CleanupEditEntity(m_BatchEditEntities[i]);
-                        m_BatchEditEntities.RemoveAt(i);
+                        continue;
                     }
-                    m_BatchNodes.RemoveAt(i);
-                    if (m_IsBulkRunning)
+
+                    if (EntityManager.Exists(batchNode) &&
+                        !EntityManager.HasComponent<Deleted>(batchNode) &&
+                        !m_PendingNodes.Contains(batchNode))
                     {
-                        m_ProcessedNodes++;
+                        m_PendingNodes.Insert(0, batchNode);
                     }
                 }
             }
 
-            if (m_BatchNodes.Count == 0 && m_Phase != BulkPhase.None)
+            if (excludeNodes != null)
             {
-                m_Phase = BulkPhase.None;
-                m_PhaseWaitFrames = 0;
+                foreach (Entity ex in excludeNodes)
+                {
+                    m_PendingNodes.RemoveAll(n => n == ex);
+                    m_BatchStartSignatures.Remove(ex);
+                    if (EntityManager.Exists(ex) && EntityManager.HasComponent<TrafficSettingsPendingEvaluation>(ex))
+                    {
+                        EntityManager.RemoveComponent<TrafficSettingsPendingEvaluation>(ex);
+                    }
+                }
             }
 
-            if (EntityManager.Exists(node) && EntityManager.HasComponent<TrafficSettingsPendingEvaluation>(node))
-            {
-                EntityManager.RemoveComponent<TrafficSettingsPendingEvaluation>(node);
-            }
+            m_BatchNodes.Clear();
+            m_BatchEditEntities.Clear();
+            m_BatchStartSignatures.Clear();
+            m_Phase = BulkPhase.None;
+            m_PhaseWaitFrames = 0;
         }
 
         private void UpdateBatchPipeline(Entity fakePrefabRef)
@@ -752,6 +810,177 @@ namespace TrafficSettings.Core
             m_Phase = BulkPhase.WaitingForConnectors;
         }
 
+        private void ApplyNodeConnectionsDirectly(
+            Entity node,
+            Entity fakePrefabRef,
+            Dictionary<LaneKey, (Entity ConnectorEntity, Connector Connector)> uniqueSourceConnectors,
+            HashSet<LaneKey> unmanagedLanes,
+            HashSet<LaneKey> existingCustomLanes,
+            bool cleanCustomEnabled)
+        {
+            var existingByKey = new Dictionary<LaneKey, ModifiedLaneConnections>();
+            var obsoleteConnEntities = new List<Entity>();
+
+            if (EntityManager.HasBuffer<ModifiedLaneConnections>(node))
+            {
+                DynamicBuffer<ModifiedLaneConnections> existingBuffer = EntityManager.GetBuffer<ModifiedLaneConnections>(node);
+                for (int i = 0; i < existingBuffer.Length; i++)
+                {
+                    ModifiedLaneConnections item = existingBuffer[i];
+                    var key = new LaneKey(item.edgeEntity, item.laneIndex);
+                    if (!existingByKey.ContainsKey(key))
+                    {
+                        existingByKey[key] = item;
+                    }
+                    else if (item.modifiedConnections != Entity.Null && EntityManager.Exists(item.modifiedConnections))
+                    {
+                        obsoleteConnEntities.Add(item.modifiedConnections);
+                    }
+                }
+            }
+
+            var newModLanes = new List<ModifiedLaneConnections>(uniqueSourceConnectors.Count);
+            var visitedConns = new HashSet<Entity>();
+
+            foreach (var kv in uniqueSourceConnectors)
+            {
+                LaneKey laneKey = kv.Key;
+                Entity connectorEntity = kv.Value.ConnectorEntity;
+                Connector connector = kv.Value.Connector;
+
+                if (existingByKey.TryGetValue(laneKey, out ModifiedLaneConnections existingMod))
+                {
+                    existingByKey.Remove(laneKey);
+
+                    if (unmanagedLanes.Contains(laneKey))
+                    {
+                        if (existingMod.modifiedConnections != Entity.Null && EntityManager.Exists(existingMod.modifiedConnections))
+                        {
+                            obsoleteConnEntities.Add(existingMod.modifiedConnections);
+                        }
+                        continue;
+                    }
+
+                    if (existingMod.modifiedConnections != Entity.Null &&
+                        EntityManager.Exists(existingMod.modifiedConnections) &&
+                        EntityManager.HasBuffer<GeneratedConnection>(existingMod.modifiedConnections))
+                    {
+                        newModLanes.Add(existingMod);
+                        continue;
+                    }
+                }
+
+                if (unmanagedLanes.Contains(laneKey))
+                {
+                    continue;
+                }
+
+                Entity connBufEntity = EntityManager.CreateEntity();
+                EntityManager.AddComponentData(connBufEntity, new DataOwner(connector.node));
+                EntityManager.AddComponentData(connBufEntity, new PrefabRef(fakePrefabRef));
+                DynamicBuffer<GeneratedConnection> genConns = EntityManager.AddBuffer<GeneratedConnection>(connBufEntity);
+
+                if (EntityManager.HasBuffer<TrafficLaneConnection>(connectorEntity))
+                {
+                    visitedConns.Clear();
+                    using NativeArray<TrafficLaneConnection> laneConns =
+                        EntityManager.GetBuffer<TrafficLaneConnection>(connectorEntity).ToNativeArray(Allocator.Temp);
+                    for (int lc = 0; lc < laneConns.Length; lc++)
+                    {
+                        Entity connEntity = laneConns[lc].connection;
+                        if (connEntity == Entity.Null ||
+                            !visitedConns.Add(connEntity) ||
+                            !EntityManager.Exists(connEntity) ||
+                            !EntityManager.HasBuffer<Connection>(connEntity))
+                        {
+                            continue;
+                        }
+
+                        DynamicBuffer<Connection> conns = EntityManager.GetBuffer<Connection>(connEntity);
+                        for (int c = 0; c < conns.Length; c++)
+                        {
+                            Connection conn = conns[c];
+                            if (!conn.sourceEdge.Equals(conn.targetEdge))
+                            {
+                                genConns.Add(new GeneratedConnection
+                                {
+                                    sourceEntity = conn.sourceEdge,
+                                    targetEntity = conn.targetEdge,
+                                    laneIndexMap = new int2(connector.laneIndex, conn.targetNode.GetLaneIndex() & 0xFF),
+                                    lanePositionMap = conn.lanePositionMap,
+                                    carriagewayAndGroupIndexMap = conn.laneCarriagewayWithGroupIndexMap,
+                                    method = conn.method,
+                                    isUnsafe = conn.isUnsafe,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                newModLanes.Add(new ModifiedLaneConnections
+                {
+                    edgeEntity = connector.edge,
+                    laneIndex = connector.laneIndex,
+                    lanePosition = connector.lanePosition,
+                    carriagewayAndGroup = connector.carriagewayAndGroupIndex,
+                    modifiedConnections = connBufEntity,
+                });
+            }
+
+            foreach (var leftover in existingByKey)
+            {
+                bool keepManual = !cleanCustomEnabled && existingCustomLanes.Contains(leftover.Key);
+                Entity connEnt = leftover.Value.modifiedConnections;
+                if (keepManual && connEnt != Entity.Null && EntityManager.Exists(connEnt) && EntityManager.HasBuffer<GeneratedConnection>(connEnt))
+                {
+                    newModLanes.Add(leftover.Value);
+                }
+                else if (connEnt != Entity.Null && EntityManager.Exists(connEnt))
+                {
+                    obsoleteConnEntities.Add(connEnt);
+                }
+            }
+
+            for (int i = 0; i < obsoleteConnEntities.Count; i++)
+            {
+                Entity obs = obsoleteConnEntities[i];
+                if (EntityManager.Exists(obs) && !EntityManager.HasComponent<Deleted>(obs))
+                {
+                    EntityManager.AddComponentData(obs, default(Deleted));
+                }
+            }
+
+            if (newModLanes.Count > 0)
+            {
+                DynamicBuffer<ModifiedLaneConnections> modBuf = EntityManager.HasBuffer<ModifiedLaneConnections>(node)
+                    ? EntityManager.GetBuffer<ModifiedLaneConnections>(node)
+                    : EntityManager.AddBuffer<ModifiedLaneConnections>(node);
+                modBuf.ResizeUninitialized(newModLanes.Count);
+                for (int i = 0; i < newModLanes.Count; i++)
+                {
+                    modBuf[i] = newModLanes[i];
+                }
+
+                if (!EntityManager.HasComponent<ModifiedConnections>(node))
+                {
+                    EntityManager.AddComponentData(node, default(ModifiedConnections));
+                }
+            }
+            else if (EntityManager.HasBuffer<ModifiedLaneConnections>(node))
+            {
+                EntityManager.RemoveComponent<ModifiedLaneConnections>(node);
+                if (EntityManager.HasComponent<ModifiedConnections>(node))
+                {
+                    EntityManager.RemoveComponent<ModifiedConnections>(node);
+                }
+            }
+
+            if (!EntityManager.HasComponent<Updated>(node))
+            {
+                EntityManager.AddComponentData(node, default(Updated));
+            }
+        }
+
         private void CheckConnectorsReady()
         {
             m_PhaseWaitFrames++;
@@ -767,9 +996,20 @@ namespace TrafficSettings.Core
                 }
             }
 
-            if (allReady || m_PhaseWaitFrames >= ConnectorWaitTimeoutFrames)
+            if (allReady)
             {
                 m_Phase = BulkPhase.Applying;
+                return;
+            }
+
+            if (m_PhaseWaitFrames >= ConnectorWaitTimeoutFrames)
+            {
+                CoreInitializer.LogDiag($"[BATCH_CONNECTOR_TIMEOUT] timedOutCount={m_BatchEditEntities.Count}");
+                CancelInFlightBatch(null, requeueRemaining: false);
+                if (m_PendingNodes.Count == 0)
+                {
+                    FinishBulkAction();
+                }
             }
         }
 
@@ -892,6 +1132,10 @@ namespace TrafficSettings.Core
                     var bikeOnlySourcesWithSafeSharedExit = new HashSet<LaneKey>();
                     var bikeOnlyTargetsWithBikeInput = new HashSet<TrafficSettingsNodeSelection.TargetLaneKey>();
 
+                    // Deduplicate Source vs TwoWay connectors cleanly: GenerateConnectorsSystem creates
+                    // one ConnectorType.TwoWay from source positions (first, with outgoing Connection buffers)
+                    // and a second ConnectorType.TwoWay from target positions.
+                    var uniqueSourceConnectors = new Dictionary<LaneKey, (Entity ConnectorEntity, Connector Connector)>();
                     DynamicBuffer<ConnectorElement> connectorElements = connectorElementBuffer[editEntity];
                     int connTotalCount = connectorElements.Length;
                     for (int cIdx = 0; cIdx < connectorElements.Length; cIdx++)
@@ -903,10 +1147,28 @@ namespace TrafficSettings.Core
                         }
 
                         Connector connector = connectorData[connectorEntity];
-                        if (connector.connectorType != ConnectorType.Source || !laneConnectionsBuffer.HasBuffer(connectorEntity))
+                        if ((connector.connectorType != ConnectorType.Source && connector.connectorType != ConnectorType.TwoWay) ||
+                            !laneConnectionsBuffer.HasBuffer(connectorEntity))
                         {
                             continue;
                         }
+
+                        var key = new LaneKey(connector.edge, connector.laneIndex);
+                        if (!uniqueSourceConnectors.TryGetValue(key, out var existingEntry))
+                        {
+                            uniqueSourceConnectors[key] = (connectorEntity, connector);
+                        }
+                        else if (laneConnectionsBuffer[existingEntry.ConnectorEntity].Length == 0 &&
+                                 laneConnectionsBuffer[connectorEntity].Length > 0)
+                        {
+                            uniqueSourceConnectors[key] = (connectorEntity, connector);
+                        }
+                    }
+
+                    foreach (var kv in uniqueSourceConnectors)
+                    {
+                        Entity connectorEntity = kv.Value.ConnectorEntity;
+                        Connector connector = kv.Value.Connector;
 
                         var srcTargetKey = new TrafficSettingsNodeSelection.TargetLaneKey(connector.edge, connector.laneIndex);
                         if (!laneCapsByKey.TryGetValue(srcTargetKey, out var srcCaps) || srcCaps.SupportsCar || !srcCaps.SupportsBike)
@@ -914,7 +1176,7 @@ namespace TrafficSettings.Core
                             continue;
                         }
 
-                        var srcLaneKey = new LaneKey(connector.edge, connector.laneIndex);
+                        LaneKey srcLaneKey = kv.Key;
                         DynamicBuffer<TrafficLaneConnection> laneConns = laneConnectionsBuffer[connectorEntity];
                         for (int lc = 0; lc < laneConns.Length; lc++)
                         {
@@ -948,22 +1210,13 @@ namespace TrafficSettings.Core
                         }
                     }
 
-                    for (int cIdx = 0; cIdx < connectorElements.Length; cIdx++)
+                    foreach (var kv in uniqueSourceConnectors)
                     {
-                        Entity connectorEntity = connectorElements[cIdx].entity;
-                        if (!connectorData.HasComponent(connectorEntity))
-                        {
-                            continue;
-                        }
-
-                        Connector connector = connectorData[connectorEntity];
-                        if (connector.connectorType != ConnectorType.Source)
-                        {
-                            continue;
-                        }
+                        Entity connectorEntity = kv.Value.ConnectorEntity;
+                        Connector connector = kv.Value.Connector;
 
                         sourceLaneCount++;
-                        LaneKey laneKey = new LaneKey(connector.edge, connector.laneIndex);
+                        LaneKey laneKey = kv.Key;
 
                         // Leave Owner driveway edges, pure track lanes, and isolated BicyclesOnly lanes that have
                         // neither bike-to-bike exits nor safe shared exits unmanaged (never force BicyclesOnly->Car merges).
@@ -1131,63 +1384,24 @@ namespace TrafficSettings.Core
                         continue;
                     }
 
-                using (EntityCommandBuffer commandBuffer = new EntityCommandBuffer(Allocator.TempJob))
-                {
-                    // Run RemoveUTurns so Traffic mod generates ModifiedLaneConnections for every source lane
-                    // and strips same-edge U-turns while preserving each connection's isUnsafe flag.
-                    var job = new LaneConnectorToolSystem.ApplyLaneConnectionsActionJob
-                    {
-                        edgeData = edgeData,
-                        deletedData = deletedData,
-                        connectorData = connectorData,
-                        connectionsBuffer = connectionsBuffer,
-                        connectorElementBuffer = connectorElementBuffer,
-                        modifiedConnectionBuffer = modifiedConnectionBuffer,
-                        generatedConnectionBuffer = generatedConnectionBuffer,
-                        connectedEdgeBuffer = connectedEdgeBuffer,
-                        editIntersectionEntity = editEntity,
-                        fakePrefabRef = fakePrefabRef,
-                        actionData = new ActionOverlayData
-                        {
-                            entity = node,
-                            mode = ModUISystem.ActionOverlayPreview.RemoveUTurns,
-                        },
-                        laneConnectionsBuffer = laneConnectionsBuffer,
-                        commandBuffer = commandBuffer,
-                    };
-
-                    job.Execute();
-                    commandBuffer.Playback(EntityManager);
-                }
+                // Direct single-pass builder (replaces LaneConnectorToolSystem.ApplyLaneConnectionsActionJob):
+                // - Handles BOTH ConnectorType.Source AND ConnectorType.TwoWay lanes uniformly
+                // - Skips creating throwaway entities for unmanagedLanes upfront
+                // - Marks ONLY node + its connected edges Updated (no neighbor-intersection Updated cascades)
+                ApplyNodeConnectionsDirectly(
+                    node,
+                    fakePrefabRef,
+                    uniqueSourceConnectors,
+                    unmanagedLanes,
+                    existingCustomLanes,
+                    cleanCustomEnabled);
 
                 // Post-processing:
-                // 1. Remove unmanaged lanes (pure track, pure bike, Owner driveways) from ModifiedLaneConnections.
-                // 2. Strip unsafe road connections (preserving sole forward transitions) and U-turns,
-                //    splitting shared Road+Track connections to Track-only when unsafe for cars.
-                // 3. Restore preserved track connections on shared Road+Track lanes.
-                // 4. Preserve empty connection buffers on managed lanes so Traffic forbids illegal/unsafe turns.
+                // 1. Strip unsafe road/bicycle connections and geometric U-turns (splitting Road+Track to Track-only).
+                // 2. Restore preserved track connections on shared Road+Track lanes.
+                // 3. Preserve empty connection buffers on managed lanes so Traffic forbids illegal/unsafe turns.
                 if (EntityManager.HasBuffer<ModifiedLaneConnections>(node))
                 {
-                    using NativeList<Entity> unusedConnEntities = new NativeList<Entity>(Allocator.Temp);
-                    DynamicBuffer<ModifiedLaneConnections> modLanes = EntityManager.GetBuffer<ModifiedLaneConnections>(node);
-
-                    for (int m = modLanes.Length - 1; m >= 0; m--)
-                    {
-                        ModifiedLaneConnections modLane = modLanes[m];
-                        LaneKey laneKey = new LaneKey(modLane.edgeEntity, modLane.laneIndex);
-                        Entity connEntity = modLane.modifiedConnections;
-
-                        if (unmanagedLanes.Contains(laneKey))
-                        {
-                            if (connEntity != Entity.Null && EntityManager.Exists(connEntity))
-                            {
-                                unusedConnEntities.Add(connEntity);
-                            }
-                            modLanes.RemoveAt(m);
-                            continue;
-                        }
-                    }
-
                     // Strip unsafe road connections and U-turns while preventing dead ends on source lanes and target edges
                     TrafficSettingsNodeSelection.FilterNodeUnsafeAndUTurns(
                         EntityManager,
@@ -1195,7 +1409,7 @@ namespace TrafficSettings.Core
                         (edge, laneIdx) => cleanCustomEnabled || !existingCustomLanes.Contains(new LaneKey(edge, laneIdx)),
                         stripInvalidEdges: true);
 
-                    modLanes = EntityManager.GetBuffer<ModifiedLaneConnections>(node);
+                    DynamicBuffer<ModifiedLaneConnections> modLanes = EntityManager.GetBuffer<ModifiedLaneConnections>(node);
                     for (int m = modLanes.Length - 1; m >= 0; m--)
                     {
                         ModifiedLaneConnections modLane = modLanes[m];
@@ -1247,14 +1461,6 @@ namespace TrafficSettings.Core
                     }
 
                     bool hasRemainingModLanes = modLanes.Length > 0;
-
-                    for (int d = 0; d < unusedConnEntities.Length; d++)
-                    {
-                        if (EntityManager.Exists(unusedConnEntities[d]))
-                        {
-                            EntityManager.DestroyEntity(unusedConnEntities[d]);
-                        }
-                    }
 
                     if (!hasRemainingModLanes)
                     {
@@ -1386,6 +1592,7 @@ namespace TrafficSettings.Core
             }
 
             m_SessionEdgeSignatures[node] = TrafficSettingsNodeSelection.ComputeSessionEdgeSignature(EntityManager, node);
+            m_EdgeBranchHashes[node] = TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, node, includeNodeSignals: false);
         }
 
         private void EnqueuePendingNode(Entity node)
@@ -1449,7 +1656,20 @@ namespace TrafficSettings.Core
                 {
                     SetKnownNode(node, TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, node));
                     ScheduleNetworkRefresh(node);
-                    CoreInitializer.LogDiag($"[POST_APPLY_DEAD_END_RECOVERED] {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, node, m_SessionEdgeSignatures)}");
+                    m_DeadEndRetryCounts.TryGetValue(node, out int retries);
+                    bool autoRemoveNew = CoreInitializer.GetRemoveUnsafeOnNewIntersections?.Invoke() ?? true;
+                    if (retries < 1 && autoRemoveNew && !m_ManualClearedVanillaNodes.Contains(node) &&
+                        TrafficSettingsNodeSelection.IsRealPublicIntersection(EntityManager, node) &&
+                        !EntityManager.HasComponent<TrafficSettingsPendingEvaluation>(node))
+                    {
+                        m_DeadEndRetryCounts[node] = retries + 1;
+                        EntityManager.AddComponentData(node, new TrafficSettingsPendingEvaluation
+                        {
+                            FramesRemaining = 4,
+                            WasNewlyCreated = 0,
+                        });
+                    }
+                    CoreInitializer.LogDiag($"[POST_APPLY_DEAD_END_RECOVERED] retry={retries < 1} {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, node, m_SessionEdgeSignatures)}");
                     continue;
                 }
 
@@ -1475,6 +1695,7 @@ namespace TrafficSettings.Core
 
             using NativeArray<Entity> allNodes = m_NodeQuery.ToEntityArray(Allocator.Temp);
             using NativeList<Entity> orphanedAutoNodes = new NativeList<Entity>(Allocator.Temp);
+            using NativeList<Entity> lightRemovedBaselineNodes = new NativeList<Entity>(Allocator.Temp);
             int autoCount = 0;
             int customCount = 0;
             int existingUnsafeRealPublic = 0;
@@ -1489,6 +1710,13 @@ namespace TrafficSettings.Core
                     hasAuto = false;
                 }
 
+                if (!EntityManager.HasComponent<TrafficLights>(node) &&
+                    HasRemoveTrafficLightsFlag(node) &&
+                    !EntityManager.HasComponent<TrafficSettingsKeepLightsRemoved>(node))
+                {
+                    lightRemovedBaselineNodes.Add(node);
+                }
+
                 int hash = TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, node);
                 SetKnownNode(node, hash);
 
@@ -1501,6 +1729,15 @@ namespace TrafficSettings.Core
                     {
                         existingUnsafeRealPublic++;
                     }
+                }
+            }
+
+            for (int i = 0; i < lightRemovedBaselineNodes.Length; i++)
+            {
+                Entity lightNode = lightRemovedBaselineNodes[i];
+                if (EntityManager.Exists(lightNode) && !EntityManager.HasComponent<TrafficSettingsKeepLightsRemoved>(lightNode))
+                {
+                    EntityManager.AddComponent<TrafficSettingsKeepLightsRemoved>(lightNode);
                 }
             }
 
@@ -1537,6 +1774,11 @@ namespace TrafficSettings.Core
             m_UpdatedCandidateSet.Clear();
             m_UpdatedCandidateList.Clear();
             m_UpdatedTriggerSource.Clear();
+
+            if (m_UpdatedNodeQuery.IsEmptyIgnoreFilter && m_UpdatedEdgeQuery.IsEmptyIgnoreFilter)
+            {
+                return;
+            }
 
             if (!m_UpdatedNodeQuery.IsEmptyIgnoreFilter)
             {
@@ -1644,18 +1886,120 @@ namespace TrafficSettings.Core
             }
         }
 
+        private bool HasRemoveTrafficLightsFlag(Entity node)
+        {
+            return EntityManager.HasComponent<Upgraded>(node) &&
+                   (EntityManager.GetComponentData<Upgraded>(node).m_Flags.m_General & CompositionFlags.General.RemoveTrafficLights) != 0;
+        }
+
+        private bool HasAllWayStopFlag(Entity node)
+        {
+            return EntityManager.HasComponent<Upgraded>(node) &&
+                   (EntityManager.GetComponentData<Upgraded>(node).m_Flags.m_General & CompositionFlags.General.AllWayStop) != 0;
+        }
+
+        private void CheckTrafficLightPreservation()
+        {
+            bool preserveLights = CoreInitializer.GetPreserveDisabledTrafficLights?.Invoke() ?? true;
+
+            for (int i = 0; i < m_UpdatedCandidateList.Count; i++)
+            {
+                Entity node = m_UpdatedCandidateList[i];
+                if (!EntityManager.Exists(node) || EntityManager.HasComponent<Deleted>(node))
+                {
+                    continue;
+                }
+
+                if (HasAllWayStopFlag(node))
+                {
+                    if (EntityManager.HasComponent<TrafficSettingsKeepLightsRemoved>(node))
+                    {
+                        EntityManager.RemoveComponent<TrafficSettingsKeepLightsRemoved>(node);
+                    }
+                    continue;
+                }
+
+                if (!EntityManager.HasComponent<TrafficLights>(node) && HasRemoveTrafficLightsFlag(node))
+                {
+                    if (!EntityManager.HasComponent<TrafficSettingsKeepLightsRemoved>(node))
+                    {
+                        EntityManager.AddComponent<TrafficSettingsKeepLightsRemoved>(node);
+                    }
+                }
+            }
+
+            if (m_KeepLightsCheckQuery.IsEmptyIgnoreFilter)
+            {
+                return;
+            }
+
+            using NativeArray<Entity> flaggedNodes = m_KeepLightsCheckQuery.ToEntityArray(Allocator.Temp);
+            for (int i = 0; i < flaggedNodes.Length; i++)
+            {
+                Entity node = flaggedNodes[i];
+                if (!EntityManager.Exists(node) || EntityManager.HasComponent<Deleted>(node))
+                {
+                    continue;
+                }
+
+                if (!preserveLights || HasAllWayStopFlag(node))
+                {
+                    EntityManager.RemoveComponent<TrafficSettingsKeepLightsRemoved>(node);
+                    continue;
+                }
+
+                int liveBranchHash = TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, node, includeNodeSignals: false);
+                int liveSessionSig = TrafficSettingsNodeSelection.ComputeSessionEdgeSignature(EntityManager, node);
+                bool roadChanged = !m_EdgeBranchHashes.TryGetValue(node, out int prevBranchHash) ||
+                                   prevBranchHash != liveBranchHash ||
+                                   !m_SessionEdgeSignatures.TryGetValue(node, out int prevSess) ||
+                                   prevSess != liveSessionSig;
+
+                if (!roadChanged && !HasRemoveTrafficLightsFlag(node))
+                {
+                    // Zero road branches/prefabs changed: player manually re-enabled Traffic Lights via upgrade tool.
+                    EntityManager.RemoveComponent<TrafficSettingsKeepLightsRemoved>(node);
+                    CoreInitializer.LogDiag($"[TL_MANUAL_ENABLE] node={TrafficSettingsDiagnostics.FormatEntity(node)}");
+                    continue;
+                }
+
+                Upgraded upgraded = EntityManager.HasComponent<Upgraded>(node)
+                    ? EntityManager.GetComponentData<Upgraded>(node)
+                    : default;
+                upgraded.m_Flags.m_General |= CompositionFlags.General.RemoveTrafficLights;
+                if (EntityManager.HasComponent<Upgraded>(node))
+                {
+                    EntityManager.SetComponentData(node, upgraded);
+                }
+                else
+                {
+                    EntityManager.AddComponentData(node, upgraded);
+                }
+
+                EntityManager.RemoveComponent<TrafficLights>(node);
+                ScheduleNetworkRefresh(node);
+                SetKnownNode(node, TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, node));
+                CoreInitializer.LogInfo($"Preserved disabled traffic lights on intersection {node}.");
+                CoreInitializer.LogDiag($"[TL_PRESERVED_RESTORED] roadChg={roadChanged} {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, node, m_SessionEdgeSignatures)}");
+            }
+        }
+
         private void UpdateNewIntersectionsMonitoring()
         {
             bool autoRemoveNew = CoreInitializer.GetRemoveUnsafeOnNewIntersections?.Invoke() ?? true;
 
             // Check newly created nodes or existing nodes whose road branch/lane/prefab topology changed
-            if (autoRemoveNew && (!m_UpdatedNodeQuery.IsEmptyIgnoreFilter || !m_UpdatedEdgeQuery.IsEmptyIgnoreFilter))
+            if (autoRemoveNew && m_UpdatedCandidateList.Count > 0)
             {
-                CollectUpdatedCandidateNodes();
-
                 for (int i = 0; i < m_UpdatedCandidateList.Count; i++)
                 {
                     Entity node = m_UpdatedCandidateList[i];
+                    if (EntityManager.HasComponent<TrafficSettingsNeedsRefresh>(node) ||
+                        EntityManager.HasComponent<TrafficSettingsPendingEvaluation>(node))
+                    {
+                        continue;
+                    }
+
                     string trigger = m_UpdatedTriggerSource.TryGetValue(node, out string src) ? src : "Unknown";
                     int currentHash = TrafficSettingsNodeSelection.ComputeTopologyHash(EntityManager, node);
                     int currentSessionSig = TrafficSettingsNodeSelection.ComputeSessionEdgeSignature(EntityManager, node);
@@ -1667,13 +2011,36 @@ namespace TrafficSettings.Core
                     bool autoManagedDesynced = EntityManager.HasComponent<TrafficSettingsAutoManaged>(node) &&
                                                !TrafficSettingsNodeSelection.HasCustomLaneOverrides(EntityManager, node);
 
+                    if (topologyChanged || sessionEdgesChanged)
+                    {
+                        m_ManualClearedVanillaNodes.Remove(node);
+                        m_DeadEndRetryCounts.Remove(node);
+                    }
+
                     if (wasKnown && !topologyChanged && !sessionEdgesChanged && !autoManagedDesynced)
                     {
-                        SubLaneStats skipStats = TrafficSettingsDiagnostics.InspectLiveSubLanes(EntityManager, node);
-                        if ((skipStats.UnsafeCarSubLanes > 0 || skipStats.UTurnCarSubLanes > 0) &&
+                        if (!TrafficSettingsNodeSelection.HasCustomLaneOverrides(EntityManager, node) &&
                             TrafficSettingsNodeSelection.IsRealPublicIntersection(EntityManager, node))
                         {
-                            CoreInitializer.LogDiag($"[SKIP_WITH_UNSAFE] trigger={trigger} {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, node, m_SessionEdgeSignatures)}");
+                            SubLaneStats skipStats = TrafficSettingsDiagnostics.InspectLiveSubLanes(EntityManager, node);
+                            if (skipStats.UnsafeCarSubLanes > 0 || skipStats.UTurnCarSubLanes > 0)
+                            {
+                                m_DeadEndRetryCounts.TryGetValue(node, out int retries);
+                                if (retries == 0 && !m_ManualClearedVanillaNodes.Contains(node))
+                                {
+                                    CoreInitializer.LogDiag($"[QUEUE_EVAL_UNSAFE] trigger={trigger} {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, node, m_SessionEdgeSignatures)}");
+                                    SetKnownNode(node, currentHash);
+                                    EntityManager.AddComponentData(node, new TrafficSettingsPendingEvaluation
+                                    {
+                                        FramesRemaining = SettleFrames,
+                                        WasNewlyCreated = 0,
+                                    });
+                                }
+                                else
+                                {
+                                    CoreInitializer.LogDiag($"[SKIP_WITH_UNSAFE] trigger={trigger} retries={retries} manualClear={m_ManualClearedVanillaNodes.Contains(node)} {TrafficSettingsDiagnostics.DescribeNodeFull(EntityManager, node, m_SessionEdgeSignatures)}");
+                                }
+                            }
                         }
                         continue;
                     }

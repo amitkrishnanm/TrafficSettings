@@ -84,6 +84,9 @@ namespace TrafficSettings
         [SettingsUISection(kSection, kAutomationGroup)]
         public bool CleanCustomIntersections { get; set; } = true;
 
+        [SettingsUISection(kSection, kAutomationGroup)]
+        public bool PreserveDisabledTrafficLights { get; set; } = true;
+
         // --- About ---
 
         [SettingsUISection(kSection, kAboutGroup)]
@@ -93,6 +96,7 @@ namespace TrafficSettings
         {
             RemoveUnsafeOnNewIntersections = true;
             CleanCustomIntersections = true;
+            PreserveDisabledTrafficLights = true;
         }
 
         private static void QueueRemoveAllUnsafeConnections()
@@ -191,6 +195,10 @@ namespace TrafficSettings
                 // Clean Custom Intersections
                 { m_Setting.GetOptionLabelLocaleID(nameof(Setting.CleanCustomIntersections)), "Clean Customized Intersections" },
                 { m_Setting.GetOptionDescLocaleID(nameof(Setting.CleanCustomIntersections)), "Removes unsafe connections from intersections you manually customized, while keeping all your custom safe lane connections intact (never wipes or resets them)." },
+
+                // Preserve Disabled Traffic Lights
+                { m_Setting.GetOptionLabelLocaleID(nameof(Setting.PreserveDisabledTrafficLights)), "Keep Disabled Traffic Lights Off" },
+                { m_Setting.GetOptionDescLocaleID(nameof(Setting.PreserveDisabledTrafficLights)), "Prevents Cities: Skylines II from re-enabling traffic lights you manually disabled when adjacent roads are upgraded, split, or reconnected." },
 
                 // Version
                 { m_Setting.GetOptionLabelLocaleID(nameof(Setting.Version)), "Version" },

@@ -12,6 +12,12 @@ namespace TrafficSettings.Core
     {
         public static Func<bool> GetCleanCustomIntersections { get; private set; } = () => true;
         public static Func<bool> GetRemoveUnsafeOnNewIntersections { get; private set; } = () => true;
+        public static Func<bool> GetPreserveDisabledTrafficLights { get; private set; } = () => true;
+
+        public static void SetPreserveDisabledTrafficLights(Func<bool> getter)
+        {
+            if (getter != null) GetPreserveDisabledTrafficLights = getter;
+        }
         public static Action<string> LogInfo { get; private set; } = Console.WriteLine;
         public static Action<string> LogWarn { get; private set; } = Console.WriteLine;
         public static Action<string> LogError { get; private set; } = Console.Error.WriteLine;

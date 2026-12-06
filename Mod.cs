@@ -172,6 +172,9 @@ namespace TrafficSettings
                     bool success = (bool)initMethod.Invoke(null, parameters);
                     if (success && parameters[9] != null)
                     {
+                        MethodInfo setPreserveLightsMethod = initType.GetMethod("SetPreserveDisabledTrafficLights", BindingFlags.Public | BindingFlags.Static);
+                        setPreserveLightsMethod?.Invoke(null, new object[] { (Func<bool>)(() => Settings?.PreserveDisabledTrafficLights ?? true) });
+
                         var runner = (Delegate)parameters[9];
                         TrafficBridge.SetActionRunner((int actionMode, out string message) =>
                         {

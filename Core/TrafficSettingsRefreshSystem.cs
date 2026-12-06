@@ -45,8 +45,7 @@ namespace TrafficSettings.Core
             }
 
             using NativeArray<Entity> nodes = m_RefreshQuery.ToEntityArray(Allocator.Temp);
-            using NativeList<Entity> edgesToDirty = new NativeList<Entity>(Allocator.Temp);
-            using NativeList<Entity> nodesToDirty = new NativeList<Entity>(Allocator.Temp);
+            using NativeList<Entity> entitiesToDirty = new NativeList<Entity>(Allocator.Temp);
             using NativeList<Entity> completedNodes = new NativeList<Entity>(Allocator.Temp);
 
             // Pass 1: Read ConnectedEdge buffers without performing structural changes
@@ -61,8 +60,8 @@ namespace TrafficSettings.Core
                 TrafficSettingsNeedsRefresh refresh = EntityManager.GetComponentData<TrafficSettingsNeedsRefresh>(node);
                 if (refresh.FramesRemaining > 1)
                 {
-                    edgesToDirty.Add(node);
-                    CollectExtendedNetwork(node, edgesToDirty, nodesToDirty);
+                    entitiesToDirty.Add(node);
+                    CollectConnectedEdges(node, entitiesToDirty);
 
                     refresh.FramesRemaining--;
                     EntityManager.SetComponentData(node, refresh);
@@ -74,27 +73,17 @@ namespace TrafficSettings.Core
                 }
             }
 
-            // Pass 2: Apply structural Updated / BatchesUpdated changes after buffer reads complete
-            for (int i = 0; i < edgesToDirty.Length; i++)
+            // Pass 2: Apply Updated / BatchesUpdated only to the node and its connected edges
+            // (never dirty unrelated neighbor intersections to avoid update cascades).
+            for (int i = 0; i < entitiesToDirty.Length; i++)
             {
-                Entity entity = edgesToDirty[i];
+                Entity entity = entitiesToDirty[i];
                 if (EntityManager.Exists(entity) &&
                     !EntityManager.HasComponent<Deleted>(entity) &&
                     !EntityManager.HasComponent<Game.Tools.Temp>(entity))
                 {
                     AddUpdatedIfMissing(entity);
                     AddBatchesUpdatedIfMissing(entity);
-                }
-            }
-
-            for (int i = 0; i < nodesToDirty.Length; i++)
-            {
-                Entity neighbor = nodesToDirty[i];
-                if (EntityManager.Exists(neighbor) &&
-                    !EntityManager.HasComponent<Deleted>(neighbor) &&
-                    !EntityManager.HasComponent<Game.Tools.Temp>(neighbor))
-                {
-                    AddUpdatedIfMissing(neighbor);
                 }
             }
 
@@ -124,7 +113,7 @@ namespace TrafficSettings.Core
             }
         }
 
-        private void CollectExtendedNetwork(Entity node, NativeList<Entity> edgesToDirty, NativeList<Entity> nodesToDirty)
+        private void CollectConnectedEdges(Entity node, NativeList<Entity> entitiesToDirty)
         {
             if (!EntityManager.HasBuffer<ConnectedEdge>(node))
             {
@@ -135,25 +124,12 @@ namespace TrafficSettings.Core
             for (int i = 0; i < connectedEdges.Length; i++)
             {
                 Entity edgeEntity = connectedEdges[i].m_Edge;
-                if (!EntityManager.Exists(edgeEntity) ||
-                    EntityManager.HasComponent<Deleted>(edgeEntity) ||
-                    EntityManager.HasComponent<Game.Tools.Temp>(edgeEntity) ||
-                    !EntityManager.HasComponent<Edge>(edgeEntity))
+                if (EntityManager.Exists(edgeEntity) &&
+                    !EntityManager.HasComponent<Deleted>(edgeEntity) &&
+                    !EntityManager.HasComponent<Game.Tools.Temp>(edgeEntity) &&
+                    EntityManager.HasComponent<Edge>(edgeEntity))
                 {
-                    continue;
-                }
-
-                edgesToDirty.Add(edgeEntity);
-
-                Edge edge = EntityManager.GetComponentData<Edge>(edgeEntity);
-                Entity otherNode = edge.m_Start == node ? edge.m_End : edge.m_Start;
-                if (otherNode != Entity.Null &&
-                    otherNode != node &&
-                    EntityManager.Exists(otherNode) &&
-                    !EntityManager.HasComponent<Deleted>(otherNode) &&
-                    !EntityManager.HasComponent<Game.Tools.Temp>(otherNode))
-                {
-                    nodesToDirty.Add(otherNode);
+                    entitiesToDirty.Add(edgeEntity);
                 }
             }
         }
